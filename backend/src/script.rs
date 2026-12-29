@@ -20,6 +20,11 @@ impl Script {
         self.characters.iter().find(|c| c.is_named(name))
     }
 
+    /// Get a character or traveler by name.
+    pub fn get_any(&self, name: &str) -> Option<&Character> {
+        self.get_character(name).or_else(|| self.get_traveler(name))
+    }
+
     /// Whether the named character is in this script.
     pub fn has_character(&self, name: &str) -> bool {
         self.get_character(name).is_some()

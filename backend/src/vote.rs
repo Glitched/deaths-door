@@ -18,6 +18,11 @@ use crate::lock::LockExt;
 pub struct VoteInProgress {
     /// The nominated player.
     pub player_name: String,
+    /// Who nominated them, if recorded.
+    pub nominator: Option<String>,
+    /// The nominee is a traveler, so this is a call for exile: every player may
+    /// support it and no dead votes are spent.
+    pub is_exile: bool,
     /// Voters selected so far; the running tally is this list's length.
     pub voters: Vec<String>,
 }
@@ -41,9 +46,11 @@ impl VoteSession {
     }
 
     /// Start (or restart) a tally for a nominee and broadcast the change.
-    pub async fn start(&self, player_name: String) {
+    pub async fn start(&self, player_name: String, nominator: Option<String>, is_exile: bool) {
         *self.inner.lock_recover() = Some(VoteInProgress {
             player_name,
+            nominator,
+            is_exile,
             voters: Vec::new(),
         });
         self.manager.notify_current().await;
@@ -59,6 +66,20 @@ impl VoteSession {
         };
         self.manager.notify_current().await;
         Some(updated)
+    }
+
+    /// Follow a player rename, silently (the rename itself broadcasts).
+    pub fn rename(&self, old_name: &str, new_name: &str) {
+        if let Some(session) = self.inner.lock_recover().as_mut() {
+            for name in std::iter::once(&mut session.player_name)
+                .chain(session.nominator.iter_mut())
+                .chain(session.voters.iter_mut())
+            {
+                if name == old_name {
+                    *name = new_name.to_string();
+                }
+            }
+        }
     }
 
     /// Clear the tally and broadcast (used by the explicit cancel endpoint).

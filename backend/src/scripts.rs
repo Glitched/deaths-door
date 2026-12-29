@@ -23,8 +23,7 @@ static DATA: Lazy<GameData> =
 /// Return the [`Script`] for a given name value, or `None` if it has no data.
 ///
 /// All three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising)
-/// have their character pools and night orders wired up; travelers are only
-/// populated for Trouble Brewing so far.
+/// have their character pools, travelers, and night orders wired up.
 pub fn get_script_by_name(name: &str) -> Option<&'static Script> {
     let script_name = ScriptName::from_str(name)?;
     DATA.scripts.get(script_name.value())
@@ -42,8 +41,8 @@ mod tests {
         // (script id, expected character count, expected traveler count)
         let expected = [
             ("trouble_brewing", 22, 5),
-            ("sects_and_violets", 25, 0),
-            ("bad_moon_rising", 25, 0),
+            ("sects_and_violets", 25, 5),
+            ("bad_moon_rising", 25, 5),
         ];
         for (name, char_count, traveler_count) in expected {
             let script =
@@ -70,6 +69,13 @@ mod tests {
                     "{name}: {} has empty description",
                     c.name
                 );
+                for effect in c.effect_rules.keys() {
+                    assert!(
+                        c.status_effects.contains(effect),
+                        "{name}: {} has a rule for unknown effect {effect}",
+                        c.name
+                    );
+                }
             }
         }
     }

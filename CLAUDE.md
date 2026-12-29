@@ -60,9 +60,15 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 
 **Event Sourcing**: All game state mutations are persisted as events to SQLite. A pure `apply(state, event) -> GameState` function rebuilds state from events. This enables game reload, rewind (undo), and forking (branching alternate timelines).
 
-**Game State** (`game_state.rs`): Immutable `GameState`/`PlayerState` structs (owned, cloned on update). Derived methods include `living_player_count()`, `execution_threshold()`, and `get_dead_players_with_vote()`. Also tracks an optional `chopping_block` (player up for execution + optional vote count) that auto-clears in `apply()` when that player dies or is removed, or when night begins. Updated via `GameManager::dispatch()` which atomically applies, persists, and notifies SSE subscribers.
+**Game State** (`game_state.rs`): Immutable `GameState`/`PlayerState` structs (owned, cloned on update). Players are identified by a `PlayerId` assigned in join order (never reused) and stored in seating order; state refers to players by ID, while events and the API use names, resolved against the state an event applies to. Derived methods include `living_player_count()`, `execution_threshold()`, and `get_dead_players_with_vote()`. Also tracks an optional chopping block (`block`: player up for execution + optional vote count) that auto-clears in `apply()` when that player dies or is removed, or when night begins. Updated via `GameManager::execute(|state| ...)`, which validates a command and records the event it returns under one lock (put checks inside the closure, not before it), then notifies SSE subscribers; `dispatch()` does the same for an event that needs no checks.
 
-**Day/night cycle** (`apply.rs` + `routes/game.rs`): `GameState.phase` (day/night) drives the app's day/night modes; games open on the first night. `POST /game/day/begin` starts a day (increments `day_number`); night deaths queue in `deaths_to_announce` and are announced one at a time via `POST /game/day/announce_death` (fires the death scene). `POST /game/nominations` records a confirmed vote `{player_name, voters, votes?}`: voters must be in `eligible_voters` (living, or dead holding a dead vote — dead votes are spent automatically), each player (alive or dead) can be nominated once per day (`nominations_today`), and the chopping block resolves in `apply()` — meeting `execution_threshold` and beating the standing count (current block votes, or `tied_votes` where earlier nominations tied) takes the block; exactly matching the standing count empties the block and the tie stands for the rest of the day (`votes_to_take_block` surfaces the live number to beat); fewer votes change nothing. `POST /game/day/end` executes whoever is on the block (`PlayerExecuted` event, public — not queued for announcement) and sets `executed_today`, which closes nominations until the next day; `POST /game/night/begin` enters night (clears nominations/block; a night after any day is not the first night). Setting the night-step bookmark directly drives the same cycle ("Dawn" begins a day, "Dusk" begins a night); going from "Dawn" back to another step before anything happened that day resumes the same night. The overlay keeps `deaths_to_announce` players looking alive until they are announced or nominations begin; leftovers are dropped at dusk. The auto death effect only fires for daytime deaths — night kills stay silent. Day-cycle/nomination routes live in `routes/day.rs`.
+**Day/night cycle** (`apply.rs` + `routes/game.rs`): `GameState.phase` (day/night) drives the app's day/night modes; games open on the first night. `POST /game/day/begin` starts a day (increments `day_number`); night deaths queue in `deaths_to_announce` and are announced one at a time via `POST /game/day/announce_death` (fires the death scene). `POST /game/nominations` records a confirmed vote `{player_name, voters, votes?}`: voters must be in `eligible_voters` (living, or dead holding a dead vote — dead votes are spent automatically), each player (alive or dead) can be nominated once per day (`nominations_today`), and the chopping block resolves in `apply()` — meeting `execution_threshold` and beating the standing count (current block votes, or `tied_votes` where earlier nominations tied) takes the block; exactly matching the standing count empties the block and the tie stands for the rest of the day (`votes_to_take_block` surfaces the live number to beat); fewer votes change nothing. `POST /game/day/end` executes whoever is on the block (`PlayerExecuted` event, public — not queued for announcement) and sets `executed_today`, which closes nominations until the next day; `POST /game/night/begin` enters night (clears nominations/block; a night after any day is not the first night). Setting the night-step bookmark directly drives the same cycle ("Dawn" begins a day, "Dusk" begins a night); going from "Dawn" back to another step before anything happened that day resumes the same night. The overlay keeps `deaths_to_announce` players looking alive until they are announced or nominations begin; leftovers are dropped at dusk. The auto death effect only fires for daytime deaths — night kills stay silent. Vote outcomes are stored in the event (`outcome`) so rule changes don't alter old games; logs without one are resolved on replay. Day-cycle/nomination routes live in `routes/day.rs`.
+
+**Ending a day**: `POST /game/day/end` takes `?result=died|survived|appears_dead` (Devil's Advocate/Pacifist/Fool survive; a Zombuul `appears_dead`, setting `secretly_alive`), and records `DayEnded` when nobody is on the block. Either closes nominations (`nominations_closed`), except for a living Butcher after one execution. The day's executions, nominations (`last_day_nominations`), and deaths are kept through the following night for abilities that ask about them, and lapse at dawn.
+
+**Nominators and exile**: nominations and `vote/start` take an optional `nominator` (living, once per day; see `eligible_nominators`). Nominating a traveler is a call for exile: everyone may support it, no dead votes are spent, it needs half of all players (`exile_threshold`), and it never touches the block (`outcome` is `exiled`/`exile_failed`).
+
+**Characters and reminders**: `POST /players/set_character` turns one player into another character (Scarlet Woman → Imp); `/players/swap_character` trades two, moving alignments too before day 1 unless `swap_alignments` says otherwise. `POST /players/reorder` sets the seating, which decides `living_neighbors`. Status effects carry a source player and an expiry (`reminders`; `status_effects` stays a plain name list): both default from the character's `effect_rules` in the game data, expired ones are removed by the dusk/dawn event itself, and those marked `ends_with_source` end when the source dies or changes character. The Drunk is a Townsfolk with "Is the Drunk"; the Lunatic is a Demon with "Is the Lunatic". Neither is ever dealt from the pool.
 
 **Live vote tally** (`vote.rs`): `POST /game/vote/start` opens an ephemeral tally (not event-sourced, like the timer) surfaced as `vote_in_progress` in `/game/state`/SSE so the overlay shows the count climbing; `POST /game/vote/voters` replaces the voter selection (full list each time), `POST /game/vote/cancel` abandons it, and `POST /game/vote/confirm` records the nomination through the same path as `POST /game/nominations`. The tally clears on phase changes, `day/end`, game switches (new/load/rewind/fork), and game end; a failed confirm restores it.
 
@@ -72,7 +78,7 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 
 **Event Store** (`event_store.rs`): `rusqlite`-backed persistence. Single `events` table with `game_id`, `sequence`, `event_type`, and JSON `payload`. Supports `get_events()`, `delete_after_sequence()` (rewind), and `fork_game()`.
 
-**Character/Script System**: Character, traveler, and night-step definitions are embedded from `data/botc_data.json` (`include_str!`) and parsed into `Script`/`Character` structs. `scripts.rs` is the registry (`get_script_by_name`); all three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising) have their character pools and night orders wired up, though travelers are only populated for Trouble Brewing so far.
+**Character/Script System**: Character, traveler, and night-step definitions are embedded from `data/botc_data.json` (`include_str!`) and parsed into `Script`/`Character` structs. `scripts.rs` is the registry (`get_script_by_name`); all three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising) have their character pools, travelers, and night orders wired up. Icons only exist for the Trouble Brewing characters.
 
 **Real-time Updates**: `GET /game/stream` provides Server-Sent Events (SSE) via a `tokio::sync::broadcast` channel. REST endpoints remain available for polling (used by the iOS app).
 
@@ -87,7 +93,7 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 ### Key Data Flow
 
 1. **Game Creation**: Script selected → Game state initialized → Roles manually included via API → Ready for players
-2. **Mutations**: Route handler calls `manager.dispatch(event)` → `apply()` produces new immutable state → Event persisted to SQLite → SSE subscribers notified via broadcast
+2. **Mutations**: Route handler calls `manager.execute(...)`, which validates and decides on an event → `apply()` produces new immutable state → Event persisted to SQLite → SSE subscribers notified via broadcast
 3. **Switching timelines**: new game, load, rewind, and fork also broadcast the resulting state
 4. **Frontend**: React overlay connects via `EventSource` to `/game/stream` → Receives full state on connect and after every mutation → Renders timer, player list (or chopping block during a vote), vote info, and scene-effect visuals
 
@@ -138,13 +144,15 @@ let (status, body) = get(&app, "/game/state").await;
 
 - **Backend**: `cargo fmt` (rustfmt) and `cargo clippy` clean (CI runs `clippy -D warnings`); proper error enums (`StoreError`, `GameError`) via `thiserror`, mapped to HTTP status by `From<…> for AppError`.
 - **Frontend**: ESLint, TypeScript strict mode, Tailwind v4 + shadcn/ui
-- **Immutability**: Game state is effectively immutable — all mutations go through `dispatch()`, which produces a new state via the pure `apply()` function.
+- **Immutability**: Game state is effectively immutable — all mutations go through `execute()`/`dispatch()`, which produces a new state via the pure `apply()` function.
 
 ### API Response Format
 
 Player data is returned with nested character objects:
 ```json
 {
+  "id": 1,
+  "seat": 1,
   "name": "Alice",
   "character": {
     "name": "Imp",
@@ -154,8 +162,11 @@ Player data is returned with nested character objects:
     "category": "demon"
   },
   "is_alive": true,
+  "secretly_alive": false,
   "has_used_dead_vote": false,
-  "status_effects": ["Poisoned"]
+  "living_neighbors": ["Carol", "Bob"],
+  "status_effects": ["Poisoned"],
+  "reminders": [{ "name": "Poisoned", "source": "Bob", "expires": "dusk" }]
 }
 ```
 

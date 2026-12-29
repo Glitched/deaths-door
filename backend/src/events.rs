@@ -8,6 +8,51 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::game_state::{ExecutionResult, NominationOutcome};
+use crate::status_effect::Expiry;
+
+/// A reminder removed as a consequence of another event. Stored as
+/// `[player, effect]`, or `[player, effect, source]` when the source is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ClearedEffectWire", into = "ClearedEffectWire")]
+pub struct ClearedEffect {
+    pub player_name: String,
+    pub effect: String,
+    /// The player whose ability caused it. `None` clears only a reminder that
+    /// has no recorded source.
+    pub source: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ClearedEffectWire {
+    Sourced(String, String, String),
+    Unsourced(String, String),
+}
+
+impl From<ClearedEffectWire> for ClearedEffect {
+    fn from(wire: ClearedEffectWire) -> Self {
+        let (player_name, effect, source) = match wire {
+            ClearedEffectWire::Sourced(p, e, s) => (p, e, Some(s)),
+            ClearedEffectWire::Unsourced(p, e) => (p, e, None),
+        };
+        ClearedEffect {
+            player_name,
+            effect,
+            source,
+        }
+    }
+}
+
+impl From<ClearedEffect> for ClearedEffectWire {
+    fn from(c: ClearedEffect) -> Self {
+        match c.source {
+            Some(s) => ClearedEffectWire::Sourced(c.player_name, c.effect, s),
+            None => ClearedEffectWire::Unsourced(c.player_name, c.effect),
+        }
+    }
+}
+
 /// A persisted game event payload. The `type` tag value matches the Python
 /// `EventType` enum string values exactly, for wire/storage compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,9 +63,14 @@ pub enum EventPayload {
     },
     NightStepSet {
         step: String,
+        /// Reminders that ran out, when the step begins a new day or night.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
     },
     FirstNightSet {
         is_first_night: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
     },
     RoleVisibilitySet {
         should_reveal_roles: bool,
@@ -54,12 +104,30 @@ pub enum EventPayload {
     CharactersSwapped {
         name1: String,
         name2: String,
+        /// Whether alignments moved along with the characters.
+        #[serde(default)]
+        swap_alignments: bool,
+    },
+    /// A player became a different character (e.g. Scarlet Woman → Imp).
+    CharacterChanged {
+        player_name: String,
+        character_name: String,
+        alignment: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
+    },
+    /// The seating order was set: every player's name, clockwise.
+    PlayersReordered {
+        names: Vec<String>,
     },
     PlayerAliveSet {
         player_name: String,
         is_alive: bool,
+        /// The player only registers as dead (a Zombuul's first death).
         #[serde(default)]
-        cleared_effects: Vec<(String, String)>,
+        secretly_alive: bool,
+        #[serde(default)]
+        cleared_effects: Vec<ClearedEffect>,
     },
     DeadVoteUsedSet {
         player_name: String,
@@ -72,10 +140,19 @@ pub enum EventPayload {
     StatusEffectAdded {
         player_name: String,
         effect: String,
+        /// The player whose ability caused it, if known.
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        expires: Option<Expiry>,
     },
     StatusEffectRemoved {
         player_name: String,
         effect: String,
+        /// Remove only the reminder from this player; `None` removes every
+        /// reminder with the name.
+        #[serde(default)]
+        source: Option<String>,
     },
     DemonBluffsSet {
         bluffs: Vec<String>,
@@ -87,28 +164,58 @@ pub enum EventPayload {
     },
     ChoppingBlockCleared,
     /// Dawn breaks: the game enters the day phase.
-    DayBegan,
+    DayBegan {
+        /// Reminders that ran out at dawn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
+    },
     /// Dusk falls: the game enters the night phase; the day's nominations and
     /// chopping block are cleared.
-    NightBegan,
+    NightBegan {
+        /// Reminders that ran out at dusk.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
+    },
     /// A night death was announced to the players.
     DeathAnnounced {
         player_name: String,
     },
     /// A nomination's vote was confirmed. `votes` is the counted total (it can
-    /// differ from `voters.len()`, e.g. a Bureaucrat's triple vote); the
-    /// chopping-block resolution happens in `apply`.
+    /// differ from `voters.len()`, e.g. a Bureaucrat's triple vote).
     NominationRecorded {
         player_name: String,
         voters: Vec<String>,
         votes: u32,
+        #[serde(default)]
+        nominator: Option<String>,
+        /// What the vote did, decided when it was confirmed so later rule
+        /// changes can't alter it. Missing in older logs, where `apply` works
+        /// it out.
+        #[serde(default)]
+        outcome: Option<NominationOutcome>,
+    },
+    /// The town voted on exiling a traveler. Not an execution: anyone may
+    /// support it and no dead votes are spent.
+    ExileRecorded {
+        player_name: String,
+        #[serde(default)]
+        nominator: Option<String>,
+        supporters: Vec<String>,
+        votes: u32,
+        exiled: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cleared_effects: Vec<ClearedEffect>,
     },
     /// The player on the chopping block was executed at the end of the day.
     PlayerExecuted {
         player_name: String,
         #[serde(default)]
-        cleared_effects: Vec<(String, String)>,
+        result: ExecutionResult,
+        #[serde(default)]
+        cleared_effects: Vec<ClearedEffect>,
     },
+    /// The day closed without an execution.
+    DayEnded,
     /// The storyteller ended the game; `winner` is "good" or "evil".
     GameEnded {
         winner: String,
@@ -131,6 +238,8 @@ impl EventPayload {
             EventPayload::PlayerRemoved { .. } => "player_removed",
             EventPayload::PlayerRenamed { .. } => "player_renamed",
             EventPayload::CharactersSwapped { .. } => "characters_swapped",
+            EventPayload::CharacterChanged { .. } => "character_changed",
+            EventPayload::PlayersReordered { .. } => "players_reordered",
             EventPayload::PlayerAliveSet { .. } => "player_alive_set",
             EventPayload::DeadVoteUsedSet { .. } => "dead_vote_used_set",
             EventPayload::PlayerAlignmentSet { .. } => "player_alignment_set",
@@ -139,11 +248,13 @@ impl EventPayload {
             EventPayload::DemonBluffsSet { .. } => "demon_bluffs_set",
             EventPayload::ChoppingBlockSet { .. } => "chopping_block_set",
             EventPayload::ChoppingBlockCleared => "chopping_block_cleared",
-            EventPayload::DayBegan => "day_began",
-            EventPayload::NightBegan => "night_began",
+            EventPayload::DayBegan { .. } => "day_began",
+            EventPayload::NightBegan { .. } => "night_began",
             EventPayload::DeathAnnounced { .. } => "death_announced",
             EventPayload::NominationRecorded { .. } => "nomination_recorded",
+            EventPayload::ExileRecorded { .. } => "exile_recorded",
             EventPayload::PlayerExecuted { .. } => "player_executed",
+            EventPayload::DayEnded => "day_ended",
             EventPayload::GameEnded { .. } => "game_ended",
         }
     }
@@ -172,19 +283,42 @@ impl GameEvent {
     }
 }
 
+/// `" (cleared: Poisoned from Alice)"`, or nothing if no reminders ended.
+fn describe_cleared(cleared: &[ClearedEffect]) -> String {
+    if cleared.is_empty() {
+        return String::new();
+    }
+    let effects = cleared
+        .iter()
+        .map(|c| format!("{} from {}", c.effect, c.player_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" (cleared: {effects})")
+}
+
 /// Return a human-readable description of an event payload.
 pub fn describe_event(payload: &EventPayload) -> String {
     match payload {
         EventPayload::GameCreated { script_name } => {
             format!("Game created with script {script_name}")
         }
-        EventPayload::NightStepSet { step } => format!("Night step set to {step}"),
-        EventPayload::FirstNightSet { is_first_night } => {
-            if *is_first_night {
-                "Set to first night".to_string()
+        EventPayload::NightStepSet {
+            step,
+            cleared_effects,
+        } => format!(
+            "Night step set to {step}{}",
+            describe_cleared(cleared_effects)
+        ),
+        EventPayload::FirstNightSet {
+            is_first_night,
+            cleared_effects,
+        } => {
+            let night = if *is_first_night {
+                "first"
             } else {
-                "Set to subsequent night".to_string()
-            }
+                "subsequent"
+            };
+            format!("Set to {night} night{}", describe_cleared(cleared_effects))
         }
         EventPayload::RoleVisibilitySet {
             should_reveal_roles,
@@ -214,25 +348,43 @@ pub fn describe_event(payload: &EventPayload) -> String {
         EventPayload::PlayerRenamed { old_name, new_name } => {
             format!("{old_name} renamed to {new_name}")
         }
-        EventPayload::CharactersSwapped { name1, name2 } => {
-            format!("{name1} and {name2} swapped characters")
+        EventPayload::CharactersSwapped {
+            name1,
+            name2,
+            swap_alignments,
+        } => {
+            let what = if *swap_alignments {
+                "characters and alignments"
+            } else {
+                "characters"
+            };
+            format!("{name1} and {name2} swapped {what}")
         }
+        EventPayload::CharacterChanged {
+            player_name,
+            character_name,
+            alignment,
+            cleared_effects,
+        } => format!(
+            "{player_name} became the {character_name} ({alignment}){}",
+            describe_cleared(cleared_effects)
+        ),
+        EventPayload::PlayersReordered { names } => format!("Seating set to {}", names.join(", ")),
         EventPayload::PlayerAliveSet {
             player_name,
             is_alive,
+            secretly_alive,
             cleared_effects,
         } => {
-            let action = if *is_alive { "resurrected" } else { "died" };
-            let mut desc = format!("{player_name} {action}");
-            if !cleared_effects.is_empty() {
-                let effects = cleared_effects
-                    .iter()
-                    .map(|(n, e)| format!("{e} from {n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                desc.push_str(&format!(" (cleared: {effects})"));
-            }
-            desc
+            let action = match (is_alive, secretly_alive) {
+                (true, _) => "resurrected",
+                (false, true) => "registers as dead but lives on",
+                (false, false) => "died",
+            };
+            format!(
+                "{player_name} {action}{}",
+                describe_cleared(cleared_effects)
+            )
         }
         EventPayload::DeadVoteUsedSet {
             player_name,
@@ -254,10 +406,18 @@ pub fn describe_event(payload: &EventPayload) -> String {
         EventPayload::StatusEffectAdded {
             player_name,
             effect,
-        } => format!("{player_name} gained {effect}"),
+            source,
+            ..
+        } => match source {
+            Some(source) if source != player_name => {
+                format!("{player_name} gained {effect} (from {source})")
+            }
+            _ => format!("{player_name} gained {effect}"),
+        },
         EventPayload::StatusEffectRemoved {
             player_name,
             effect,
+            ..
         } => format!("{player_name} lost {effect}"),
         EventPayload::DemonBluffsSet { bluffs } => {
             if bluffs.is_empty() {
@@ -271,8 +431,12 @@ pub fn describe_event(payload: &EventPayload) -> String {
             None => format!("{player_name} is on the chopping block"),
         },
         EventPayload::ChoppingBlockCleared => "Chopping block cleared".to_string(),
-        EventPayload::DayBegan => "Day began".to_string(),
-        EventPayload::NightBegan => "Night fell".to_string(),
+        EventPayload::DayBegan { cleared_effects } => {
+            format!("Day began{}", describe_cleared(cleared_effects))
+        }
+        EventPayload::NightBegan { cleared_effects } => {
+            format!("Night fell{}", describe_cleared(cleared_effects))
+        }
         EventPayload::DeathAnnounced { player_name } => {
             format!("{player_name}'s death was announced")
         }
@@ -280,14 +444,50 @@ pub fn describe_event(payload: &EventPayload) -> String {
             player_name,
             voters,
             votes,
+            nominator,
+            ..
         } => {
+            let by = nominator
+                .as_ref()
+                .map(|n| format!(" by {n}"))
+                .unwrap_or_default();
             format!(
-                "{player_name} was nominated: {votes} vote{} ({})",
+                "{player_name} was nominated{by}: {votes} vote{} ({})",
                 if *votes == 1 { "" } else { "s" },
                 voters.join(", ")
             )
         }
-        EventPayload::PlayerExecuted { player_name, .. } => format!("{player_name} was executed"),
+        EventPayload::ExileRecorded {
+            player_name,
+            votes,
+            exiled,
+            cleared_effects,
+            ..
+        } => format!(
+            "{player_name} {} with {votes} in support{}",
+            if *exiled {
+                "was exiled"
+            } else {
+                "survived a call for exile"
+            },
+            describe_cleared(cleared_effects)
+        ),
+        EventPayload::PlayerExecuted {
+            player_name,
+            result,
+            cleared_effects,
+        } => {
+            let suffix = match result {
+                ExecutionResult::Died => "",
+                ExecutionResult::Survived => " but survived",
+                ExecutionResult::AppearsDead => ", registers as dead, but lives on",
+            };
+            format!(
+                "{player_name} was executed{suffix}{}",
+                describe_cleared(cleared_effects)
+            )
+        }
+        EventPayload::DayEnded => "Nobody was executed".to_string(),
         EventPayload::GameEnded { winner } => match winner.as_str() {
             "good" => "Good wins!".to_string(),
             "evil" => "Evil wins!".to_string(),

@@ -69,7 +69,12 @@
           "category": "townsfolk",
           "status_effects": [
             "Died Today"
-          ]
+          ],
+          "effect_rules": {
+            "Died Today": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Monk",
@@ -79,7 +84,13 @@
           "category": "townsfolk",
           "status_effects": [
             "Safe"
-          ]
+          ],
+          "effect_rules": {
+            "Safe": {
+              "expires": "dawn",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Ravenkeeper",
@@ -133,7 +144,13 @@
           "category": "outsider",
           "status_effects": [
             "Butler's Master"
-          ]
+          ],
+          "effect_rules": {
+            "Butler's Master": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Drunk",
@@ -141,7 +158,10 @@
           "icon_path": "drunk.png",
           "alignment": "good",
           "category": "outsider",
-          "status_effects": []
+          "status_effects": [],
+          "global_status_effects": [
+            "Is the Drunk"
+          ]
         },
         {
           "name": "Recluse",
@@ -167,7 +187,13 @@
           "category": "minion",
           "status_effects": [
             "Poisoned"
-          ]
+          ],
+          "effect_rules": {
+            "Poisoned": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Spy",
@@ -202,7 +228,6 @@
           "alignment": "evil",
           "category": "demon",
           "status_effects": [
-            "Is the Drunk",
             "Dead"
           ]
         }
@@ -214,7 +239,15 @@
           "icon_path": "thief.png",
           "alignment": "unknown",
           "category": "traveler",
-          "status_effects": []
+          "status_effects": [
+            "Negative Vote"
+          ],
+          "effect_rules": {
+            "Negative Vote": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Bureaucrat",
@@ -222,7 +255,15 @@
           "icon_path": "bureaucrat.png",
           "alignment": "unknown",
           "category": "traveler",
-          "status_effects": []
+          "status_effects": [
+            "3 Votes"
+          ],
+          "effect_rules": {
+            "3 Votes": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Gunslinger",
@@ -358,7 +399,8 @@
           "name": "Scarlet Woman",
           "description": "If the Scarlet Woman became the Imp today, show them the YOU ARE token, then the Imp token.",
           "always_show": false,
-          "show_when_dead": false
+          "show_when_dead": false,
+          "show_when_changed": true
         },
         {
           "name": "Imp",
@@ -440,7 +482,12 @@
           "category": "townsfolk",
           "status_effects": [
             "Abnormal"
-          ]
+          ],
+          "effect_rules": {
+            "Abnormal": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Flowergirl",
@@ -451,7 +498,15 @@
           "status_effects": [
             "Demon Voted",
             "Demon Not Voted"
-          ]
+          ],
+          "effect_rules": {
+            "Demon Voted": {
+              "expires": "dawn"
+            },
+            "Demon Not Voted": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Town Crier",
@@ -462,7 +517,15 @@
           "status_effects": [
             "Minion Nominated",
             "Minion Not Nominated"
-          ]
+          ],
+          "effect_rules": {
+            "Minion Nominated": {
+              "expires": "dawn"
+            },
+            "Minion Not Nominated": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Oracle",
@@ -499,7 +562,12 @@
           "status_effects": [
             "Drunk",
             "Is the Philosopher"
-          ]
+          ],
+          "effect_rules": {
+            "Drunk": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Artist",
@@ -519,7 +587,12 @@
           "category": "townsfolk",
           "status_effects": [
             "Correct"
-          ]
+          ],
+          "effect_rules": {
+            "Correct": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Sage",
@@ -555,7 +628,12 @@
           "category": "outsider",
           "status_effects": [
             "Haircuts Tonight"
-          ]
+          ],
+          "effect_rules": {
+            "Haircuts Tonight": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Klutz",
@@ -583,7 +661,13 @@
           "category": "minion",
           "status_effects": [
             "Cursed"
-          ]
+          ],
+          "effect_rules": {
+            "Cursed": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Cerenovus",
@@ -593,7 +677,13 @@
           "category": "minion",
           "status_effects": [
             "Mad"
-          ]
+          ],
+          "effect_rules": {
+            "Mad": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Pit-Hag",
@@ -624,7 +714,15 @@
             "Dead",
             "Has Ability",
             "Poisoned"
-          ]
+          ],
+          "effect_rules": {
+            "Poisoned": {
+              "ends_with_source": true
+            },
+            "Has Ability": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "No Dashii",
@@ -635,7 +733,12 @@
           "status_effects": [
             "Dead",
             "Poisoned"
-          ]
+          ],
+          "effect_rules": {
+            "Poisoned": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Vortox",
@@ -648,7 +751,72 @@
           ]
         }
       ],
-      "travelers": [],
+      "travelers": [
+        {
+          "name": "Barista",
+          "description": "Each night, until dusk, 1) a player becomes sober, healthy & gets true info, or 2) their ability works twice. They learn which.",
+          "icon_path": "barista.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "Sober & Healthy",
+            "Ability Twice"
+          ],
+          "effect_rules": {
+            "Sober & Healthy": {
+              "expires": "dusk",
+              "ends_with_source": true
+            },
+            "Ability Twice": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
+        },
+        {
+          "name": "Harlot",
+          "description": "Each night*, choose a living player: if they agree, you learn their character, but you both might die.",
+          "icon_path": "harlot.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "Dead"
+          ]
+        },
+        {
+          "name": "Butcher",
+          "description": "Each day, after the 1st execution, you may nominate again.",
+          "icon_path": "butcher.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": []
+        },
+        {
+          "name": "Bone Collector",
+          "description": "Once per game, at night*, choose a dead player: they regain their ability until dusk.",
+          "icon_path": "bonecollector.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "Has Ability",
+            "No Ability"
+          ],
+          "effect_rules": {
+            "Has Ability": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
+        },
+        {
+          "name": "Deviant",
+          "description": "If you were funny today, you cannot die by exile.",
+          "icon_path": "deviant.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": []
+        }
+      ],
       "first_night_steps": [
         {
           "name": "Dusk",
@@ -879,7 +1047,13 @@
           "category": "townsfolk",
           "status_effects": [
             "Drunk"
-          ]
+          ],
+          "effect_rules": {
+            "Drunk": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Chambermaid",
@@ -908,7 +1082,17 @@
           "status_effects": [
             "Safe",
             "Drunk"
-          ]
+          ],
+          "effect_rules": {
+            "Safe": {
+              "expires": "dawn",
+              "ends_with_source": true
+            },
+            "Drunk": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Gambler",
@@ -941,7 +1125,18 @@
             "Drunk 2",
             "Drunk 3",
             "No Ability"
-          ]
+          ],
+          "effect_rules": {
+            "Drunk 1": {
+              "ends_with_source": true
+            },
+            "Drunk 2": {
+              "ends_with_source": true
+            },
+            "Drunk 3": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Professor",
@@ -972,7 +1167,12 @@
           "category": "townsfolk",
           "status_effects": [
             "Cannot die"
-          ]
+          ],
+          "effect_rules": {
+            "Cannot die": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Pacifist",
@@ -1020,7 +1220,13 @@
           "category": "outsider",
           "status_effects": [
             "Drunk"
-          ]
+          ],
+          "effect_rules": {
+            "Drunk": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Lunatic",
@@ -1030,6 +1236,9 @@
           "category": "outsider",
           "status_effects": [
             "Chosen"
+          ],
+          "global_status_effects": [
+            "Is the Lunatic"
           ]
         },
         {
@@ -1041,7 +1250,12 @@
           "status_effects": [
             "Dead",
             "Died Today"
-          ]
+          ],
+          "effect_rules": {
+            "Died Today": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Devil's Advocate",
@@ -1051,7 +1265,13 @@
           "category": "minion",
           "status_effects": [
             "Survives Execution"
-          ]
+          ],
+          "effect_rules": {
+            "Survives Execution": {
+              "expires": "dusk",
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Assassin",
@@ -1081,7 +1301,12 @@
           "status_effects": [
             "Dead",
             "Died Today"
-          ]
+          ],
+          "effect_rules": {
+            "Died Today": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Pukka",
@@ -1092,7 +1317,12 @@
           "status_effects": [
             "Poisoned",
             "Dead"
-          ]
+          ],
+          "effect_rules": {
+            "Poisoned": {
+              "ends_with_source": true
+            }
+          }
         },
         {
           "name": "Shabaloth",
@@ -1117,7 +1347,55 @@
           ]
         }
       ],
-      "travelers": [],
+      "travelers": [
+        {
+          "name": "Apprentice",
+          "description": "On your 1st night, you gain a Townsfolk ability (if good) or a Minion ability (if evil).",
+          "icon_path": "apprentice.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "Is the Apprentice"
+          ]
+        },
+        {
+          "name": "Matron",
+          "description": "Each day, you may choose up to 3 sets of 2 players to swap seats. Players may not leave their seats to talk in private.",
+          "icon_path": "matron.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": []
+        },
+        {
+          "name": "Judge",
+          "description": "Once per game, if another player nominated, you may choose to force the current execution to pass or fail.",
+          "icon_path": "judge.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "No Ability"
+          ]
+        },
+        {
+          "name": "Bishop",
+          "description": "Only the Storyteller can nominate. At least 1 opposing player must be nominated each day.",
+          "icon_path": "bishop.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": [
+            "Nominate Good",
+            "Nominate Evil"
+          ]
+        },
+        {
+          "name": "Voudon",
+          "description": "Only you & the dead can vote. They don't need a vote token to do so. A 50% majority isn't required.",
+          "icon_path": "voudon.png",
+          "alignment": "unknown",
+          "category": "traveler",
+          "status_effects": []
+        }
+      ],
       "first_night_steps": [
         {
           "name": "Dusk",

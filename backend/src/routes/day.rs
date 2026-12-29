@@ -9,18 +9,20 @@
 
 use std::collections::HashSet;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::app::{AppError, AppJson, AppResult, AppState};
 use crate::events::EventPayload;
-use crate::game_state::{compute_death_cleared_effects, GameState, NominationOutcome};
+use crate::game_state::{ExecutionResult, GameState, NominationOutcome};
 use crate::lighting::LightingScene;
 use crate::routes::game::{build_game_state_response, maybe_phase_auto_effects, GameStateResponse};
+use crate::routes::players::push_counts;
+use crate::status_effect::Expiry;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -42,7 +44,8 @@ pub fn router() -> OpenApiRouter<AppState> {
 /// Deaths that happened overnight are waiting in `deaths_to_announce`;
 /// announce them via `POST /game/day/announce_death`, run nominations via
 /// the vote endpoints or `POST /game/nominations`, then close out with
-/// `POST /game/day/end` and `POST /game/night/begin`.
+/// `POST /game/day/end` and `POST /game/night/begin`. Reminders that last until
+/// dawn are removed.
 #[utoipa::path(
     post, path = "/game/day/begin", tag = "Game",
     responses(
@@ -51,14 +54,19 @@ pub fn router() -> OpenApiRouter<AppState> {
     )
 )]
 async fn begin_day(State(state): State<AppState>) -> AppResult<Json<GameStateResponse>> {
-    let game = state.manager.get_state().await?;
-    if game.is_day() {
-        return Err(AppError::bad_request("It is already daytime"));
-    }
-    let old_step = game.current_night_step.clone();
-    state.vote.clear_silent();
-    let new_state = state.manager.dispatch(EventPayload::DayBegan).await?;
-    maybe_phase_auto_effects(&state, &old_step, &new_state.current_night_step).await;
+    let change = state
+        .manager
+        .execute(|game| {
+            if game.is_day() {
+                return Err(AppError::bad_request("It is already daytime"));
+            }
+            state.vote.clear_silent();
+            Ok(Some(EventPayload::DayBegan {
+                cleared_effects: game.expiring_effects(Expiry::Dawn),
+            }))
+        })
+        .await?;
+    maybe_phase_auto_effects(&state, &change).await;
     Ok(Json(build_game_state_response(&state).await?))
 }
 
@@ -67,6 +75,7 @@ async fn begin_day(State(state): State<AppState>) -> AppResult<Json<GameStateRes
 /// Clears the day's nominations, any live vote tally, and anything left on
 /// the chopping block (end the day first via `POST /game/day/end` if an
 /// execution should happen). A night begun after any day is not the first night.
+/// Reminders that last until dusk are removed.
 #[utoipa::path(
     post, path = "/game/night/begin", tag = "Game",
     responses(
@@ -75,14 +84,19 @@ async fn begin_day(State(state): State<AppState>) -> AppResult<Json<GameStateRes
     )
 )]
 async fn begin_night(State(state): State<AppState>) -> AppResult<Json<GameStateResponse>> {
-    let game = state.manager.get_state().await?;
-    if !game.is_day() {
-        return Err(AppError::bad_request("It is already night"));
-    }
-    let old_step = game.current_night_step.clone();
-    state.vote.clear_silent();
-    let new_state = state.manager.dispatch(EventPayload::NightBegan).await?;
-    maybe_phase_auto_effects(&state, &old_step, &new_state.current_night_step).await;
+    let change = state
+        .manager
+        .execute(|game| {
+            if !game.is_day() {
+                return Err(AppError::bad_request("It is already night"));
+            }
+            state.vote.clear_silent();
+            Ok(Some(EventPayload::NightBegan {
+                cleared_effects: game.expiring_effects(Expiry::Dusk),
+            }))
+        })
+        .await?;
+    maybe_phase_auto_effects(&state, &change).await;
     Ok(Json(build_game_state_response(&state).await?))
 }
 
@@ -110,20 +124,21 @@ async fn announce_death(
     State(state): State<AppState>,
     AppJson(req): AppJson<AnnounceDeathRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
-    let game = state.manager.get_state().await?;
-    if !game.is_day() {
-        return Err(AppError::bad_request("Deaths are announced during the day"));
-    }
-    if !game.deaths_to_announce.contains(&req.player_name) {
-        return Err(AppError::not_found(format!(
-            "{} is not awaiting announcement",
-            req.player_name
-        )));
-    }
     state
         .manager
-        .dispatch(EventPayload::DeathAnnounced {
-            player_name: req.player_name.clone(),
+        .execute(|game| {
+            if !game.is_day() {
+                return Err(AppError::bad_request("Deaths are announced during the day"));
+            }
+            if !game.deaths_to_announce().contains(&req.player_name) {
+                return Err(AppError::not_found(format!(
+                    "{} is not awaiting announcement",
+                    req.player_name
+                )));
+            }
+            Ok(Some(EventPayload::DeathAnnounced {
+                player_name: req.player_name.clone(),
+            }))
         })
         .await?;
     // The announcement is the dramatic beat the night death skipped.
@@ -133,31 +148,65 @@ async fn announce_death(
 
 // --- Nominations ---
 
-/// Check that a nominee is valid right now: daytime, nobody executed yet,
-/// exists, and not yet nominated today. Dead players may be nominated.
-fn validate_nominee(game: &GameState, player_name: &str) -> AppResult<()> {
+/// Check that a nomination is valid right now, returning whether it is a call
+/// for exile (the nominee is a traveler). Dead players may be nominated, but
+/// only living players may nominate, once per day each.
+fn validate_nomination(
+    game: &GameState,
+    player_name: &str,
+    nominator: Option<&str>,
+) -> AppResult<bool> {
     if !game.is_day() {
         return Err(AppError::bad_request("Nominations happen during the day"));
-    }
-    if let Some(executed) = &game.executed_today {
-        return Err(AppError::bad_request(format!(
-            "Nominations are closed: {executed} was already executed today"
-        )));
     }
     let nominee = game
         .get_player(player_name)
         .ok_or_else(|| AppError::not_found(format!("Player not found: {player_name}")))?;
+    if let Some(name) = nominator {
+        if game.get_player(name).is_none() {
+            return Err(AppError::not_found(format!("Nominator not found: {name}")));
+        }
+    }
+
+    if game.is_traveler(nominee) {
+        // Exiles sit outside the execution rules: any time of day, called by
+        // anyone, once per traveler per day.
+        if game
+            .exiles_today()
+            .iter()
+            .any(|e| e.player_name == player_name)
+        {
+            return Err(AppError::bad_request(format!(
+                "{player_name}'s exile has already been called for today"
+            )));
+        }
+        return Ok(true);
+    }
+
+    if game.nominations_closed() {
+        return Err(AppError::bad_request(match game.executed_today() {
+            Some(name) => format!("Nominations are closed: {name} was already executed today"),
+            None => "Nominations are closed: the day has ended".to_string(),
+        }));
+    }
     if game.was_nominated_today(player_name) {
         return Err(AppError::bad_request(format!(
-            "{} has already been nominated today",
-            nominee.name
+            "{player_name} has already been nominated today"
         )));
     }
-    Ok(())
+    if let Some(name) = nominator {
+        if !game.eligible_nominators().iter().any(|n| n == name) {
+            return Err(AppError::bad_request(format!(
+                "{name} can't nominate (dead, or already nominated today)"
+            )));
+        }
+    }
+    Ok(false)
 }
 
-/// Check that every voter exists, is eligible, and appears only once.
-fn validate_voters(game: &GameState, voters: &[String]) -> AppResult<()> {
+/// Check that every voter exists, appears only once, and has a vote. Everyone
+/// may support an exile.
+fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppResult<()> {
     let eligible = game.eligible_voters();
     let mut seen = HashSet::new();
     for voter in voters {
@@ -166,7 +215,7 @@ fn validate_voters(game: &GameState, voters: &[String]) -> AppResult<()> {
         if !seen.insert(voter.as_str()) {
             return Err(AppError::bad_request(format!("Duplicate voter: {voter}")));
         }
-        if !eligible.contains(voter) {
+        if !is_exile && !eligible.contains(voter) {
             return Err(AppError::bad_request(format!(
                 "{voter} has no vote (dead vote already spent)"
             )));
@@ -175,38 +224,66 @@ fn validate_voters(game: &GameState, voters: &[String]) -> AppResult<()> {
     Ok(())
 }
 
-/// Validate and record a confirmed nomination, returning its outcome. Shared
-/// by `POST /game/nominations` and `POST /game/vote/confirm` (the latter
-/// already played the drama sting at `vote/start`, so it skips it here).
+/// Validate and record a finished vote, returning its outcome. Shared by
+/// `POST /game/nominations` and `POST /game/vote/confirm` (the latter already
+/// played the drama sting at `vote/start`, so it skips it here). A traveler's
+/// vote is recorded as a call for exile.
 async fn resolve_nomination(
     state: &AppState,
     player_name: &str,
+    nominator: Option<&str>,
     voters: &[String],
     votes: Option<u32>,
     fire_drama: bool,
 ) -> AppResult<NominationOutcome> {
-    let game = state.manager.get_state().await?;
-    validate_nominee(&game, player_name)?;
-    validate_voters(&game, voters)?;
-    let votes = votes.unwrap_or(voters.len() as u32);
-
-    let new_state = state
+    let mut outcome = NominationOutcome::BlockUnchanged;
+    let change = state
         .manager
-        .dispatch(EventPayload::NominationRecorded {
-            player_name: player_name.to_string(),
-            voters: voters.to_vec(),
-            votes,
+        .execute(|game| {
+            let is_exile = validate_nomination(game, player_name, nominator)?;
+            validate_voters(game, voters, is_exile)?;
+            let votes = votes.unwrap_or(voters.len() as u32);
+            let player_name = player_name.to_string();
+            let nominator = nominator.map(str::to_string);
+            if !is_exile {
+                outcome = game.resolve_votes(votes);
+                return Ok::<_, AppError>(Some(EventPayload::NominationRecorded {
+                    player_name,
+                    voters: voters.to_vec(),
+                    votes,
+                    nominator,
+                    outcome: Some(outcome),
+                }));
+            }
+            let exiled = votes as usize >= game.exile_threshold();
+            outcome = if exiled {
+                NominationOutcome::Exiled
+            } else {
+                NominationOutcome::ExileFailed
+            };
+            Ok(Some(EventPayload::ExileRecorded {
+                cleared_effects: if exiled {
+                    game.effects_ended_by_death(&player_name)
+                } else {
+                    Vec::new()
+                },
+                player_name,
+                nominator,
+                supporters: voters.to_vec(),
+                votes,
+                exiled,
+            }))
         })
         .await?;
-    let outcome = new_state
-        .nominations_today
-        .last()
-        .map(|n| n.outcome)
-        .unwrap_or(NominationOutcome::BlockUnchanged);
-    if fire_drama
-        && outcome == NominationOutcome::OnTheBlock
-        && state.effects.auto_effects().nomination
-    {
+
+    let auto = state.effects.auto_effects();
+    let died = change.before.living_player_count() > change.after.living_player_count();
+    if died {
+        push_counts(state, &change.after).await;
+    }
+    if died && auto.death {
+        state.effects.trigger(LightingScene::Death, false).await;
+    } else if fire_drama && outcome == NominationOutcome::OnTheBlock && auto.nomination {
         state.effects.trigger(LightingScene::Drama, false).await;
     }
     Ok(outcome)
@@ -221,6 +298,10 @@ pub struct NominationRequest {
     /// automatically spend their one dead vote.
     #[schema(example = json!(["Bob", "Carol"]))]
     pub voters: Vec<String>,
+    /// Who made the nomination, if you want it recorded. Must be alive and not
+    /// have nominated yet today (anyone may call for a traveler's exile).
+    #[schema(example = "Bob")]
+    pub nominator: Option<String>,
     /// Counted vote total, if it differs from the number of voters (e.g. a
     /// Bureaucrat's vote counts three times). Defaults to `voters.len()`.
     pub votes: Option<u32>,
@@ -228,7 +309,8 @@ pub struct NominationRequest {
 
 #[derive(Serialize, ToSchema)]
 pub struct NominationResponse {
-    /// What the vote did to the chopping block.
+    /// What the vote did to the chopping block or, for a traveler, whether they
+    /// were exiled.
     pub outcome: NominationOutcome,
     #[serde(flatten)]
     pub state: GameStateResponse,
@@ -243,6 +325,10 @@ pub struct NominationResponse {
 /// executed); fewer votes change nothing. Dead voters' dead votes are spent
 /// automatically, and the nomination lands in `nominations_today` (each
 /// player can be nominated once per day).
+///
+/// If the nominee is a traveler this is a call for exile instead: every player
+/// may support it, no dead votes are spent, half of all players (dead or alive)
+/// are needed, and the chopping block isn't involved.
 #[utoipa::path(
     post, path = "/game/nominations", tag = "Game",
     request_body = NominationRequest,
@@ -256,8 +342,15 @@ async fn record_nomination(
     State(state): State<AppState>,
     AppJson(req): AppJson<NominationRequest>,
 ) -> AppResult<Json<NominationResponse>> {
-    let outcome =
-        resolve_nomination(&state, &req.player_name, &req.voters, req.votes, true).await?;
+    let outcome = resolve_nomination(
+        &state,
+        &req.player_name,
+        req.nominator.as_deref(),
+        &req.voters,
+        req.votes,
+        true,
+    )
+    .await?;
     // A live tally for the same nominee is superseded by the direct result.
     if state
         .vote
@@ -279,6 +372,10 @@ pub struct StartVoteRequest {
     /// The nominated player. Must not have been nominated yet today.
     #[schema(example = "Alice")]
     pub player_name: String,
+    /// Who made the nomination, if you want it recorded. Must be alive and not
+    /// have nominated yet today (anyone may call for a traveler's exile).
+    #[schema(example = "Bob")]
+    pub nominator: Option<String>,
 }
 
 /// Start a live vote tally for a nominee.
@@ -301,8 +398,11 @@ async fn start_vote(
     AppJson(req): AppJson<StartVoteRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
     let game = state.manager.get_state().await?;
-    validate_nominee(&game, &req.player_name)?;
-    state.vote.start(req.player_name).await;
+    let is_exile = validate_nomination(&game, &req.player_name, req.nominator.as_deref())?;
+    state
+        .vote
+        .start(req.player_name, req.nominator, is_exile)
+        .await;
     // The nomination announcement is the dramatic moment.
     if state.effects.auto_effects().nomination {
         state.effects.trigger(LightingScene::Drama, false).await;
@@ -333,7 +433,8 @@ async fn set_vote_voters(
     AppJson(req): AppJson<SetVotersRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
     let game = state.manager.get_state().await?;
-    validate_voters(&game, &req.voters)?;
+    let is_exile = state.vote.current().is_some_and(|v| v.is_exile);
+    validate_voters(&game, &req.voters, is_exile)?;
     if state.vote.set_voters(req.voters).await.is_none() {
         return Err(AppError::bad_request("No vote in progress"));
     }
@@ -379,6 +480,7 @@ async fn confirm_vote(
     match resolve_nomination(
         &state,
         &session.player_name,
+        session.nominator.as_deref(),
         &session.voters,
         req.votes,
         false,
@@ -407,40 +509,59 @@ pub struct EndDayResponse {
     pub state: GameStateResponse,
 }
 
+#[derive(Deserialize, IntoParams)]
+pub struct EndDayParams {
+    /// What the execution does to the player: `died` (default), `survived`
+    /// (Devil's Advocate, Pacifist, Fool, ...), or `appears_dead` (a Zombuul's
+    /// first death: registers as dead but lives on).
+    #[serde(default)]
+    pub result: ExecutionResult,
+}
+
 /// End the day: whoever is on the chopping block is executed.
 ///
-/// Safe to call with an empty block (nobody is executed). An execution closes
-/// nominations for the day. The game stays in day mode for last words — press `POST /game/night/begin` to move on.
+/// With an empty block the day is recorded as ending without an execution.
+/// Either way nominations close, and ending the day again is a safe no-op. The
+/// game stays in day mode for last words — press `POST /game/night/begin` to
+/// move on.
 #[utoipa::path(
     post, path = "/game/day/end", tag = "Game",
+    params(EndDayParams),
     responses(
         (status = 200, description = "Day ended; executed player (if any) plus full game state", body = EndDayResponse),
         (status = 400, description = "It is not daytime")
     )
 )]
-async fn end_day(State(state): State<AppState>) -> AppResult<Json<EndDayResponse>> {
-    let game = state.manager.get_state().await?;
-    if !game.is_day() {
-        return Err(AppError::bad_request("The day has not begun"));
-    }
-    state.vote.clear_silent();
-    let executed = game.chopping_block.as_ref().map(|b| b.player_name.clone());
-    if let Some(name) = &executed {
-        let cleared_effects = compute_death_cleared_effects(&game, name);
-        let new_state = state
-            .manager
-            .dispatch(EventPayload::PlayerExecuted {
-                player_name: name.clone(),
-                cleared_effects,
+async fn end_day(
+    State(state): State<AppState>,
+    Query(params): Query<EndDayParams>,
+) -> AppResult<Json<EndDayResponse>> {
+    let mut executed = None;
+    let change = state
+        .manager
+        .execute(|game| {
+            if !game.is_day() {
+                return Err(AppError::bad_request("The day has not begun"));
+            }
+            state.vote.clear_silent();
+            executed = game.chopping_block().map(|b| b.player_name);
+            Ok(match &executed {
+                Some(name) => Some(EventPayload::PlayerExecuted {
+                    player_name: name.clone(),
+                    result: params.result,
+                    cleared_effects: if params.result == ExecutionResult::Died {
+                        game.effects_ended_by_death(name)
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                None if game.day.ended => None,
+                None => Some(EventPayload::DayEnded),
             })
-            .await?;
-        state
-            .timer
-            .push_live_activity_update(
-                new_state.living_player_count() as i64,
-                new_state.players.len() as i64,
-            )
-            .await;
+        })
+        .await?;
+    if change.before.living_player_count() > change.after.living_player_count() {
+        push_counts(&state, &change.after).await;
         // An execution is a public daytime death.
         if state.effects.auto_effects().death {
             state.effects.trigger(LightingScene::Death, false).await;

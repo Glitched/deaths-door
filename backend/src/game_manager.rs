@@ -1,10 +1,12 @@
 //! Game manager with event-sourcing dispatch pattern.
 //!
-//! All mutations go through [`GameManager::dispatch`], which atomically:
-//! 1. Creates an event from the payload,
-//! 2. Applies it to produce a new state (validating),
+//! Requests go through [`GameManager::execute`], which under one lock:
+//! 1. Validates the command against the current state and decides on an event,
+//! 2. Applies it to produce a new state,
 //! 3. Persists the event to SQLite,
 //! 4. Updates the in-memory cache and notifies SSE subscribers.
+//!
+//! [`GameManager::dispatch`] does the same for an event that needs no checks.
 
 use chrono::Utc;
 use tokio::sync::{broadcast, Mutex};
@@ -19,6 +21,12 @@ use crate::game_state::GameState;
 struct Inner {
     store: EventStore,
     state: Option<GameState>,
+}
+
+/// The state on either side of a command.
+pub struct Transition {
+    pub before: GameState,
+    pub after: GameState,
 }
 
 pub struct GameManager {
@@ -70,9 +78,35 @@ impl GameManager {
     pub async fn dispatch(&self, payload: EventPayload) -> Result<GameState, GameError> {
         let mut inner = self.inner.lock().await;
         let current = inner.state.clone().ok_or(GameError::NoActiveGame)?;
+        self.commit(&mut inner, &current, payload)
+    }
+
+    /// Validate a command against the current state and record the event it
+    /// decides on, all under one lock so two requests can't both pass the same
+    /// check. `decide` returns `None` when there is nothing to record.
+    pub async fn execute<E, F>(&self, decide: F) -> Result<Transition, E>
+    where
+        E: From<GameError>,
+        F: FnOnce(&GameState) -> Result<Option<EventPayload>, E>,
+    {
+        self.get_state().await?; // make sure a game is loaded
+        let mut inner = self.inner.lock().await;
+        let before = inner.state.clone().ok_or(GameError::NoActiveGame)?;
+        let after = match decide(&before)? {
+            Some(payload) => self.commit(&mut inner, &before, payload)?,
+            None => before.clone(),
+        };
+        Ok(Transition { before, after })
+    }
+
+    fn commit(
+        &self,
+        inner: &mut Inner,
+        current: &GameState,
+        payload: EventPayload,
+    ) -> Result<GameState, GameError> {
         let event = GameEvent::new(current.game_id, current.version, payload);
-        // Apply first to validate, then persist only after a successful apply.
-        let new_state = apply(&current, &event);
+        let new_state = apply(current, &event);
         inner.store.append(&event)?;
         inner.state = Some(new_state.clone());
         // Non-blocking broadcast; ignored if there are no subscribers.
@@ -237,6 +271,8 @@ impl GameManager {
             self.dispatch(EventPayload::StatusEffectAdded {
                 player_name: player.to_string(),
                 effect: effect.to_string(),
+                source: None,
+                expires: None,
             })
             .await?;
         }
@@ -244,6 +280,7 @@ impl GameManager {
         self.dispatch(EventPayload::PlayerAliveSet {
             player_name: "Yash".to_string(),
             is_alive: false,
+            secretly_alive: false,
             cleared_effects: Vec::new(),
         })
         .await?;

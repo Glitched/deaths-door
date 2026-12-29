@@ -10,4 +10,7 @@ pub struct NightStep {
     pub always_show: bool,
     #[serde(default)]
     pub show_when_dead: bool,
+    /// Show after a player stopped being this character since the last dawn.
+    #[serde(default, skip_serializing)]
+    pub show_when_changed: bool,
 }

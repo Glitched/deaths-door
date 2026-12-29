@@ -20,8 +20,9 @@ use crate::apply::apply;
 use crate::character::CharacterOut;
 use crate::effects::ActiveEffect;
 use crate::events::{describe_event, EventPayload};
+use crate::game_manager::Transition;
 use crate::game_state::{
-    game_state_to_included_role_outs, player_state_to_out, ChoppingBlock, GameState, Nomination,
+    game_state_to_included_role_outs, ChoppingBlock, ExecutionResult, Exile, GameState, Nomination,
     Phase,
 };
 use crate::lighting::LightingScene;
@@ -29,7 +30,7 @@ use crate::night_step::NightStep;
 use crate::player::PlayerOut;
 use crate::routes::timer::TimerStateResponse;
 use crate::script_name::ScriptName;
-use crate::status_effect::StatusEffectOut;
+use crate::status_effect::{Expiry, StatusEffectOut};
 use crate::vote::VoteInProgress;
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -64,6 +65,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 #[derive(Serialize, ToSchema)]
 pub struct GameStateBase {
     pub script_name: String,
+    /// Players in seating order, clockwise.
     pub players: Vec<PlayerOut>,
     /// Current night-step bookmark, e.g. "Dusk" or "Imp".
     pub current_night_step: String,
@@ -98,7 +100,8 @@ pub struct GameStateBase {
     /// night begins; players listed here can't be nominated again today.
     pub nominations_today: Vec<Nomination>,
     /// Everyone currently allowed to vote: living players plus dead players
-    /// holding their one dead vote.
+    /// holding their one dead vote. During a live tally for a traveler's exile,
+    /// everyone.
     pub eligible_voters: Vec<String>,
     /// The vote count at which nominations tied, emptying the chopping block.
     /// The tie stands for the rest of the day: matching it re-ties, only
@@ -108,9 +111,21 @@ pub struct GameStateBase {
     /// now: the execution threshold, raised above any current block votes or
     /// standing tie. Matching the standing count exactly (re-)ties instead.
     pub votes_to_take_block: u32,
-    /// The player executed today, if any. Nominations are closed once set;
-    /// cleared when the day ends.
+    /// The player executed today or, at night, during the day that just ended.
     pub executed_today: Option<String>,
+    /// What that execution did to them.
+    pub execution_result: Option<ExecutionResult>,
+    /// Whether nominations are over for today (someone was executed, or the day
+    /// was ended without an execution).
+    pub nominations_closed: bool,
+    /// Living players who haven't nominated yet today.
+    pub eligible_nominators: Vec<String>,
+    /// The nominations of the day that just ended, during the night after it.
+    pub last_day_nominations: Vec<Nomination>,
+    /// Calls for exile resolved today.
+    pub exiles_today: Vec<Exile>,
+    /// Support needed to exile a traveler (>= 50% of all players).
+    pub exile_threshold: usize,
     /// Which team won, once the storyteller ended the game via `POST /game/end`.
     pub winner: Option<Alignment>,
     /// A heads-up that the game may be over (demon dead, or two players left
@@ -119,17 +134,9 @@ pub struct GameStateBase {
 }
 
 pub fn game_state_base(state: &GameState) -> GameStateBase {
-    let players = match state.get_script() {
-        Some(script) => state
-            .players
-            .iter()
-            .map(|p| player_state_to_out(p, script))
-            .collect(),
-        None => Vec::new(),
-    };
     GameStateBase {
         script_name: state.script_name.clone(),
-        players,
+        players: state.players.iter().map(|p| state.player_out(p)).collect(),
         current_night_step: state.current_night_step.clone(),
         is_first_night: state.is_first_night,
         should_reveal_roles: state.should_reveal_roles,
@@ -140,19 +147,25 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
             .iter()
             .map(|c| c.to_out())
             .collect(),
-        chopping_block: state.chopping_block.clone(),
+        chopping_block: state.chopping_block(),
         night_steps: state.get_night_steps(),
         living_player_count: state.living_player_count(),
         execution_threshold: state.execution_threshold(),
         dead_players_with_vote: state.get_dead_players_with_vote(),
         phase: state.phase,
         day_number: state.day_number,
-        deaths_to_announce: state.deaths_to_announce.clone(),
-        nominations_today: state.nominations_today.clone(),
+        deaths_to_announce: state.deaths_to_announce(),
+        nominations_today: state.nominations_today(),
         eligible_voters: state.eligible_voters(),
         tied_votes: state.tied_votes,
         votes_to_take_block: state.votes_to_take_block(),
-        executed_today: state.executed_today.clone(),
+        executed_today: state.executed_today(),
+        execution_result: state.day.executions.last().map(|e| e.result),
+        nominations_closed: state.nominations_closed(),
+        eligible_nominators: state.eligible_nominators(),
+        last_day_nominations: state.last_day_nominations(),
+        exiles_today: state.exiles_today(),
+        exile_threshold: state.exile_threshold(),
         winner: state
             .winner
             .as_deref()
@@ -178,33 +191,32 @@ pub struct GameStateResponse {
 
 pub async fn build_game_state_response(state: &AppState) -> AppResult<GameStateResponse> {
     let game = state.manager.get_state().await?;
-    let timer = TimerStateResponse {
-        is_running: state.timer.get_is_running().await,
-        seconds: state.timer.get_seconds().await,
-    };
-    Ok(GameStateResponse {
-        base: game_state_base(&game),
-        timer,
-        active_effect: state.effects.active(),
-        vote_in_progress: state.vote.current(),
-    })
+    Ok(with_live_state(&game, state).await)
 }
 
-/// Build one SSE frame: the full game state plus ephemeral live state (same
-/// shape as `GET /game/state`). The timer, active effect, and live tally are
-/// read live so broadcasts carry the current countdown / scene / vote count.
-async fn sse_frame(game: &GameState, app: &AppState) -> String {
-    let timer = TimerStateResponse {
-        is_running: app.timer.get_is_running().await,
-        seconds: app.timer.get_seconds().await,
-    };
-    let payload = GameStateResponse {
-        base: game_state_base(game),
-        timer,
+/// Combine the game state with the ephemeral live state. The timer, active
+/// effect, and live tally are read live, so broadcasts carry the current
+/// countdown / scene / vote count.
+async fn with_live_state(game: &GameState, app: &AppState) -> GameStateResponse {
+    let mut base = game_state_base(game);
+    let vote_in_progress = app.vote.current();
+    if vote_in_progress.as_ref().is_some_and(|v| v.is_exile) {
+        base.eligible_voters = game.players.iter().map(|p| p.name.clone()).collect();
+    }
+    GameStateResponse {
+        base,
+        timer: TimerStateResponse {
+            is_running: app.timer.get_is_running().await,
+            seconds: app.timer.get_seconds().await,
+        },
         active_effect: app.effects.active(),
-        vote_in_progress: app.vote.current(),
-    };
-    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+        vote_in_progress,
+    }
+}
+
+/// Build one SSE frame (same shape as `GET /game/state`).
+async fn sse_frame(game: &GameState, app: &AppState) -> String {
+    serde_json::to_string(&with_live_state(game, app).await).unwrap_or_else(|_| "{}".to_string())
 }
 
 // --- New game ---
@@ -314,10 +326,10 @@ async fn get_game_state(State(state): State<AppState>) -> AppResult<Json<GameSta
 /// crosses a day/night boundary. Day is when the bookmark sits on "Dawn"
 /// (mirroring the chopping-block auto-clear rule); moving between two night
 /// steps re-fires nothing.
-pub(crate) async fn maybe_phase_auto_effects(state: &AppState, old_step: &str, new_step: &str) {
+pub(crate) async fn maybe_phase_auto_effects(state: &AppState, change: &Transition) {
     let auto = state.effects.auto_effects();
-    let was_day = old_step == "Dawn";
-    let is_day = new_step == "Dawn";
+    let was_day = change.before.current_night_step == "Dawn";
+    let is_day = change.after.current_night_step == "Dawn";
     if was_day && !is_day && auto.goodnight {
         state.effects.trigger(LightingScene::Goodnight, false).await;
     } else if !was_day && is_day && auto.morning {
@@ -358,17 +370,22 @@ async fn set_night_step(
     State(state): State<AppState>,
     AppJson(req): AppJson<SetNightStepRequest>,
 ) -> AppResult<Json<NightPhaseResponse>> {
-    let old_step = state.manager.get_state().await?.current_night_step;
-    let new_state = state
+    let change = state
         .manager
-        .dispatch(EventPayload::NightStepSet { step: req.step })
+        .execute(|game| {
+            Ok::<_, AppError>(Some(EventPayload::NightStepSet {
+                cleared_effects: game.effects_expiring_at_step(&req.step),
+                step: req.step,
+            }))
+        })
         .await?;
+    let new_state = &change.after;
     if !new_state.is_day() {
         state.vote.clear_silent();
     }
-    maybe_phase_auto_effects(&state, &old_step, &new_state.current_night_step).await;
+    maybe_phase_auto_effects(&state, &change).await;
     Ok(Json(NightPhaseResponse {
-        current_night_step: new_state.current_night_step,
+        current_night_step: new_state.current_night_step.clone(),
         is_first_night: new_state.is_first_night,
     }))
 }
@@ -388,18 +405,26 @@ async fn set_first_night(
     State(state): State<AppState>,
     AppJson(req): AppJson<SetFirstNightRequest>,
 ) -> AppResult<Json<NightPhaseResponse>> {
-    let old_step = state.manager.get_state().await?.current_night_step;
-    let new_state = state
+    let change = state
         .manager
-        .dispatch(EventPayload::FirstNightSet {
-            is_first_night: req.is_first_night,
+        .execute(|game| {
+            Ok::<_, AppError>(Some(EventPayload::FirstNightSet {
+                is_first_night: req.is_first_night,
+                // This moves to dusk, which only counts as nightfall from the day.
+                cleared_effects: if game.is_day() {
+                    game.expiring_effects(Expiry::Dusk)
+                } else {
+                    Vec::new()
+                },
+            }))
         })
         .await?;
+    let new_state = &change.after;
     state.vote.clear_silent();
     // Toggling the flag resets the bookmark to Dusk, which can cross into night.
-    maybe_phase_auto_effects(&state, &old_step, &new_state.current_night_step).await;
+    maybe_phase_auto_effects(&state, &change).await;
     Ok(Json(NightPhaseResponse {
-        current_night_step: new_state.current_night_step,
+        current_night_step: new_state.current_night_step.clone(),
         is_first_night: new_state.is_first_night,
     }))
 }
@@ -440,22 +465,28 @@ async fn set_demon_bluffs(
             req.bluffs.len()
         )));
     }
-    // Resolve each name against the current script and store the canonical
-    // character name; reject unknown roles so typos surface as a 404.
-    let game = state.manager.get_state().await?;
-    let script = game
-        .get_script()
-        .ok_or_else(|| AppError::not_found("No script loaded for the current game"))?;
-    let mut canonical = Vec::with_capacity(req.bluffs.len());
-    for name in &req.bluffs {
-        let character = script
-            .get_character(name)
-            .ok_or_else(|| AppError::not_found(format!("Role '{name}' not found in script")))?;
-        canonical.push(character.name.clone());
-    }
     state
         .manager
-        .dispatch(EventPayload::DemonBluffsSet { bluffs: canonical })
+        .execute(|game| {
+            let script = game
+                .get_script()
+                .ok_or_else(|| AppError::not_found("No script loaded for the current game"))?;
+            // Resolve each name against the current script and store the canonical
+            // character name; reject unknown roles so typos surface as a 404.
+            let bluffs = req
+                .bluffs
+                .iter()
+                .map(|name| {
+                    script
+                        .get_character(name)
+                        .map(|c| c.name.clone())
+                        .ok_or_else(|| {
+                            AppError::not_found(format!("Role '{name}' not found in script"))
+                        })
+                })
+                .collect::<AppResult<Vec<_>>>()?;
+            Ok::<_, AppError>(Some(EventPayload::DemonBluffsSet { bluffs }))
+        })
         .await?;
     Ok(Json(build_game_state_response(&state).await?))
 }
@@ -484,7 +515,7 @@ pub struct SetChoppingBlockRequest {
     request_body = SetChoppingBlockRequest,
     responses(
         (status = 200, description = "Chopping block set; full game state returned", body = GameStateResponse),
-        (status = 400, description = "Someone was already executed today"),
+        (status = 400, description = "The day has already ended"),
         (status = 404, description = "Player not found")
     )
 )]
@@ -492,20 +523,25 @@ async fn set_chopping_block(
     State(state): State<AppState>,
     AppJson(req): AppJson<SetChoppingBlockRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
-    let game = state.manager.get_state().await?;
-    let player = game
-        .get_player(&req.player_name)
-        .ok_or_else(|| AppError::not_found(format!("Player not found: {}", req.player_name)))?;
-    if let Some(executed) = &game.executed_today {
-        return Err(AppError::bad_request(format!(
-            "{executed} was already executed today"
-        )));
-    }
     state
         .manager
-        .dispatch(EventPayload::ChoppingBlockSet {
-            player_name: player.name.clone(),
-            votes: req.votes,
+        .execute(|game| {
+            if game.get_player(&req.player_name).is_none() {
+                return Err(AppError::not_found(format!(
+                    "Player not found: {}",
+                    req.player_name
+                )));
+            }
+            if game.is_day() && game.nominations_closed() {
+                return Err(AppError::bad_request(match game.executed_today() {
+                    Some(name) => format!("{name} was already executed today"),
+                    None => "The day has already ended".to_string(),
+                }));
+            }
+            Ok(Some(EventPayload::ChoppingBlockSet {
+                player_name: req.player_name.clone(),
+                votes: req.votes,
+            }))
         })
         .await?;
     if state.effects.auto_effects().nomination {
@@ -523,13 +559,13 @@ async fn set_chopping_block(
     responses((status = 200, description = "Chopping block cleared; full game state returned", body = GameStateResponse))
 )]
 async fn clear_chopping_block(State(state): State<AppState>) -> AppResult<Json<GameStateResponse>> {
-    let game = state.manager.get_state().await?;
-    if game.chopping_block.is_some() || game.tied_votes.is_some() {
-        state
-            .manager
-            .dispatch(EventPayload::ChoppingBlockCleared)
-            .await?;
-    }
+    state
+        .manager
+        .execute(|game| {
+            let standing = game.block.is_some() || game.tied_votes.is_some();
+            Ok::<_, AppError>(standing.then_some(EventPayload::ChoppingBlockCleared))
+        })
+        .await?;
     Ok(Json(build_game_state_response(&state).await?))
 }
 
@@ -564,17 +600,18 @@ async fn end_game(
     if req.winner == Alignment::Unknown {
         return Err(AppError::bad_request("Winner must be good or evil"));
     }
-    let game = state.manager.get_state().await?;
-    if game.winner.is_some() {
-        return Err(AppError::bad_request(
-            "The game has already ended (rewind to change the outcome)",
-        ));
-    }
-    state.vote.clear_silent();
     state
         .manager
-        .dispatch(EventPayload::GameEnded {
-            winner: req.winner.as_str().to_string(),
+        .execute(|game| {
+            if game.winner.is_some() {
+                return Err(AppError::bad_request(
+                    "The game has already ended (rewind to change the outcome)",
+                ));
+            }
+            state.vote.clear_silent();
+            Ok(Some(EventPayload::GameEnded {
+                winner: req.winner.as_str().to_string(),
+            }))
         })
         .await?;
     Ok(Json(build_game_state_response(&state).await?))
@@ -619,10 +656,19 @@ async fn get_game_journal(
         }
         current = next;
         match &event.payload {
-            EventPayload::DayBegan
-            | EventPayload::NightBegan
-            | EventPayload::NightStepSet { .. }
-            | EventPayload::FirstNightSet { .. }
+            EventPayload::DayBegan { cleared_effects }
+            | EventPayload::NightBegan { cleared_effects }
+            | EventPayload::NightStepSet {
+                cleared_effects, ..
+            }
+            | EventPayload::FirstNightSet {
+                cleared_effects, ..
+            } => {
+                for c in cleared_effects {
+                    journal.push_str(&format!("- {} lost {}\n", c.player_name, c.effect));
+                }
+            }
+            EventPayload::PlayersReordered { .. }
             | EventPayload::RoleVisibilitySet { .. }
             | EventPayload::RoleIncluded { .. }
             | EventPayload::RolesIncluded { .. }

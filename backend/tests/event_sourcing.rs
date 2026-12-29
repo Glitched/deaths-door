@@ -4,8 +4,19 @@ use uuid::Uuid;
 
 use deaths_door::apply::{apply, replay};
 use deaths_door::event_store::EventStore;
-use deaths_door::events::{describe_event, EventPayload, GameEvent};
-use deaths_door::game_state::{ChoppingBlock, GameState, NominationOutcome, Phase};
+use deaths_door::events::{describe_event, ClearedEffect, EventPayload, GameEvent};
+use deaths_door::game_state::{
+    ChoppingBlock, ExecutionResult, GameState, NominationOutcome, Phase,
+};
+use deaths_door::status_effect::Expiry;
+
+fn cleared(player: &str, effect: &str, source: Option<&str>) -> ClearedEffect {
+    ClearedEffect {
+        player_name: player.to_string(),
+        effect: effect.to_string(),
+        source: source.map(str::to_string),
+    }
+}
 
 fn evt(state: &GameState, payload: EventPayload) -> GameEvent {
     GameEvent::new(state.game_id, state.version, payload)
@@ -120,7 +131,7 @@ fn chopping_block_set_and_cleared() {
     );
     assert_eq!(next.version, state.version + 1);
     assert_eq!(
-        next.chopping_block,
+        next.chopping_block(),
         Some(ChoppingBlock {
             player_name: "Alice".to_string(),
             votes: Some(4),
@@ -138,11 +149,11 @@ fn chopping_block_set_and_cleared() {
             },
         ),
     );
-    assert_eq!(next.chopping_block.as_ref().unwrap().votes, None);
+    assert_eq!(next.chopping_block().unwrap().votes, None);
 
     // Explicit clear.
     let cleared = apply(&next, &evt(&next, EventPayload::ChoppingBlockCleared));
-    assert_eq!(cleared.chopping_block, None);
+    assert_eq!(cleared.chopping_block(), None);
 }
 
 #[test]
@@ -169,11 +180,12 @@ fn chopping_block_clears_when_its_player_dies_or_leaves() {
             EventPayload::PlayerAliveSet {
                 player_name: "Bob".to_string(),
                 is_alive: false,
+                secretly_alive: false,
                 cleared_effects: vec![],
             },
         ),
     );
-    assert!(bob_dead.chopping_block.is_some());
+    assert!(bob_dead.chopping_block().is_some());
 
     // Killing the player on the block clears it.
     let alice_dead = apply(
@@ -183,11 +195,12 @@ fn chopping_block_clears_when_its_player_dies_or_leaves() {
             EventPayload::PlayerAliveSet {
                 player_name: "Alice".to_string(),
                 is_alive: false,
+                secretly_alive: false,
                 cleared_effects: vec![],
             },
         ),
     );
-    assert_eq!(alice_dead.chopping_block, None);
+    assert_eq!(alice_dead.chopping_block(), None);
 
     // Removing the player on the block clears it.
     let alice_removed = apply(
@@ -199,7 +212,7 @@ fn chopping_block_clears_when_its_player_dies_or_leaves() {
             },
         ),
     );
-    assert_eq!(alice_removed.chopping_block, None);
+    assert_eq!(alice_removed.chopping_block(), None);
 
     // Renaming the player on the block follows the rename.
     let alice_renamed = apply(
@@ -212,7 +225,10 @@ fn chopping_block_clears_when_its_player_dies_or_leaves() {
             },
         ),
     );
-    assert_eq!(alice_renamed.chopping_block.unwrap().player_name, "Alicia");
+    assert_eq!(
+        alice_renamed.chopping_block().unwrap().player_name,
+        "Alicia"
+    );
 }
 
 #[test]
@@ -237,10 +253,11 @@ fn chopping_block_clears_when_night_begins() {
             &on_block,
             EventPayload::NightStepSet {
                 step: "Dawn".to_string(),
+                cleared_effects: vec![],
             },
         ),
     );
-    assert!(still_day.chopping_block.is_some());
+    assert!(still_day.chopping_block().is_some());
 
     // Stepping into the night clears it.
     let night = apply(
@@ -249,10 +266,11 @@ fn chopping_block_clears_when_night_begins() {
             &on_block,
             EventPayload::NightStepSet {
                 step: "Dusk".to_string(),
+                cleared_effects: vec![],
             },
         ),
     );
-    assert_eq!(night.chopping_block, None);
+    assert_eq!(night.chopping_block(), None);
 
     // Toggling the first-night flag (resets to Dusk) clears it too.
     let night = apply(
@@ -261,10 +279,11 @@ fn chopping_block_clears_when_night_begins() {
             &on_block,
             EventPayload::FirstNightSet {
                 is_first_night: false,
+                cleared_effects: vec![],
             },
         ),
     );
-    assert_eq!(night.chopping_block, None);
+    assert_eq!(night.chopping_block(), None);
 }
 
 #[test]
@@ -347,10 +366,13 @@ fn events_for_unknown_players_are_safe_noops() {
         EventPayload::CharactersSwapped {
             name1: "Alice".to_string(),
             name2: "Ghost".to_string(),
+            swap_alignments: false,
         },
         EventPayload::StatusEffectAdded {
             player_name: "Ghost".to_string(),
             effect: "Poisoned".to_string(),
+            source: None,
+            expires: None,
         },
         EventPayload::DeadVoteUsedSet {
             player_name: "Ghost".to_string(),
@@ -393,6 +415,7 @@ fn living_count_and_execution_threshold() {
             EventPayload::PlayerAliveSet {
                 player_name: "A".to_string(),
                 is_alive: false,
+                secretly_alive: false,
                 cleared_effects: vec![],
             },
         ),
@@ -412,6 +435,8 @@ fn status_effects_add_and_remove_are_idempotent() {
             EventPayload::StatusEffectAdded {
                 player_name: "Alice".to_string(),
                 effect: "Poisoned".to_string(),
+                source: None,
+                expires: None,
             },
         ),
     );
@@ -423,11 +448,13 @@ fn status_effects_add_and_remove_are_idempotent() {
             EventPayload::StatusEffectAdded {
                 player_name: "Alice".to_string(),
                 effect: "Poisoned".to_string(),
+                source: None,
+                expires: None,
             },
         ),
     );
     assert_eq!(
-        state.get_player("Alice").unwrap().status_effects,
+        state.get_player("Alice").unwrap().effect_names(),
         vec!["Poisoned"]
     );
 
@@ -438,6 +465,7 @@ fn status_effects_add_and_remove_are_idempotent() {
             EventPayload::StatusEffectRemoved {
                 player_name: "Alice".to_string(),
                 effect: "Poisoned".to_string(),
+                source: None,
             },
         ),
     );
@@ -456,6 +484,8 @@ fn player_alive_set_clears_cascading_effects() {
             EventPayload::StatusEffectAdded {
                 player_name: "Cara".to_string(),
                 effect: "Poisoned".to_string(),
+                source: None,
+                expires: None,
             },
         ),
     );
@@ -467,7 +497,8 @@ fn player_alive_set_clears_cascading_effects() {
             EventPayload::PlayerAliveSet {
                 player_name: "Pat".to_string(),
                 is_alive: false,
-                cleared_effects: vec![("Cara".to_string(), "Poisoned".to_string())],
+                secretly_alive: false,
+                cleared_effects: vec![cleared("Cara", "Poisoned", None)],
             },
         ),
     );
@@ -487,6 +518,7 @@ fn characters_swapped() {
             EventPayload::CharactersSwapped {
                 name1: "Alice".to_string(),
                 name2: "Bob".to_string(),
+                swap_alignments: false,
             },
         ),
     );
@@ -506,6 +538,7 @@ fn dead_players_with_vote() {
             EventPayload::PlayerAliveSet {
                 player_name: "Alice".to_string(),
                 is_alive: false,
+                secretly_alive: false,
                 cleared_effects: vec![],
             },
         ),
@@ -552,6 +585,7 @@ fn night_steps_show_when_dead_keeps_step_after_death() {
             &state,
             EventPayload::FirstNightSet {
                 is_first_night: false,
+                cleared_effects: vec![],
             },
         ),
     );
@@ -573,6 +607,7 @@ fn night_steps_show_when_dead_keeps_step_after_death() {
                 EventPayload::PlayerAliveSet {
                     player_name: name.to_string(),
                     is_alive: false,
+                    secretly_alive: false,
                     cleared_effects: vec![],
                 },
             ),
@@ -614,29 +649,18 @@ fn unclaimed_travelers_exclude_those_in_play() {
 
 #[test]
 fn player_out_resolves_travelers_and_falls_back_for_unknown_characters() {
-    use deaths_door::game_state::{player_state_to_out, PlayerState};
-    use deaths_door::scripts::get_script_by_name;
+    // Travelers resolve through the script's traveler list; an unknown
+    // character yields a minimal fallback instead of a panic (this can happen
+    // when replaying a log written against other data).
+    let state = game_with_roles(&[]);
+    let state = add_player(&state, "Wanderer", "Beggar", "good");
+    let state = add_player(&state, "Alice", "Mystery Role", "evil");
 
-    let script = get_script_by_name("trouble_brewing").unwrap();
-
-    // Travelers resolve through the script's traveler list.
-    let traveler = PlayerState::new(
-        "Wanderer".to_string(),
-        "Beggar".to_string(),
-        "good".to_string(),
-    );
-    let out = player_state_to_out(&traveler, script);
+    let out = state.player_out(state.get_player("Wanderer").unwrap());
     assert_eq!(out.character.name, "Beggar");
     assert!(!out.character.description.is_empty());
 
-    // An unknown character yields a minimal fallback instead of a panic
-    // (this can happen when replaying a log written against other data).
-    let unknown = PlayerState::new(
-        "Alice".to_string(),
-        "Mystery Role".to_string(),
-        "evil".to_string(),
-    );
-    let out = player_state_to_out(&unknown, script);
+    let out = state.player_out(state.get_player("Alice").unwrap());
     assert_eq!(out.character.name, "Mystery Role");
     assert_eq!(out.character.icon_path, "mysteryrole.png");
     assert!(out.character.description.is_empty());
@@ -699,9 +723,13 @@ fn all_payload_variants() -> Vec<EventPayload> {
         EventPayload::GameCreated {
             script_name: s("trouble_brewing"),
         },
-        EventPayload::NightStepSet { step: s("Dusk") },
+        EventPayload::NightStepSet {
+            step: s("Dusk"),
+            cleared_effects: vec![],
+        },
         EventPayload::FirstNightSet {
             is_first_night: false,
+            cleared_effects: vec![],
         },
         EventPayload::RoleVisibilitySet {
             should_reveal_roles: true,
@@ -731,11 +759,13 @@ fn all_payload_variants() -> Vec<EventPayload> {
         EventPayload::CharactersSwapped {
             name1: s("Alice"),
             name2: s("Bob"),
+            swap_alignments: false,
         },
         EventPayload::PlayerAliveSet {
             player_name: s("Alice"),
             is_alive: false,
-            cleared_effects: vec![(s("Cara"), s("Poisoned"))],
+            secretly_alive: false,
+            cleared_effects: vec![cleared("Cara", "Poisoned", Some("Pat"))],
         },
         EventPayload::DeadVoteUsedSet {
             player_name: s("Alice"),
@@ -748,10 +778,13 @@ fn all_payload_variants() -> Vec<EventPayload> {
         EventPayload::StatusEffectAdded {
             player_name: s("Alice"),
             effect: s("Poisoned"),
+            source: None,
+            expires: None,
         },
         EventPayload::StatusEffectRemoved {
             player_name: s("Alice"),
             effect: s("Poisoned"),
+            source: None,
         },
         EventPayload::DemonBluffsSet {
             bluffs: vec![s("Mayor")],
@@ -761,8 +794,12 @@ fn all_payload_variants() -> Vec<EventPayload> {
             votes: Some(4),
         },
         EventPayload::ChoppingBlockCleared,
-        EventPayload::DayBegan,
-        EventPayload::NightBegan,
+        EventPayload::DayBegan {
+            cleared_effects: vec![],
+        },
+        EventPayload::NightBegan {
+            cleared_effects: vec![],
+        },
         EventPayload::DeathAnnounced {
             player_name: s("Alice"),
         },
@@ -770,11 +807,45 @@ fn all_payload_variants() -> Vec<EventPayload> {
             player_name: s("Alice"),
             voters: vec![s("Bob"), s("Carol")],
             votes: 2,
+            nominator: None,
+            outcome: None,
         },
         EventPayload::PlayerExecuted {
             player_name: s("Alice"),
-            cleared_effects: vec![(s("Cara"), s("Poisoned"))],
+            result: ExecutionResult::Died,
+            cleared_effects: vec![cleared("Cara", "Poisoned", None)],
         },
+        EventPayload::CharacterChanged {
+            player_name: s("Pat"),
+            character_name: s("Imp"),
+            alignment: s("evil"),
+            cleared_effects: vec![cleared("Cara", "Poisoned", Some("Pat"))],
+        },
+        EventPayload::PlayersReordered {
+            names: vec![s("Bob"), s("Alice")],
+        },
+        EventPayload::StatusEffectAdded {
+            player_name: s("Alice"),
+            effect: s("Poisoned"),
+            source: Some(s("Pat")),
+            expires: Some(Expiry::Dusk),
+        },
+        EventPayload::NominationRecorded {
+            player_name: s("Alice"),
+            voters: vec![s("Bob")],
+            votes: 1,
+            nominator: Some(s("Bob")),
+            outcome: Some(NominationOutcome::OnTheBlock),
+        },
+        EventPayload::ExileRecorded {
+            player_name: s("Tess"),
+            nominator: None,
+            supporters: vec![s("Bob")],
+            votes: 1,
+            exiled: true,
+            cleared_effects: vec![],
+        },
+        EventPayload::DayEnded,
         EventPayload::GameEnded { winner: s("good") },
     ]
 }
@@ -809,6 +880,7 @@ fn legacy_event_json_without_optional_fields_deserializes() {
         EventPayload::PlayerAliveSet {
             player_name: "Alice".to_string(),
             is_alive: false,
+            secretly_alive: false,
             cleared_effects: vec![],
         }
     );
@@ -835,6 +907,7 @@ fn describe_event_is_human_readable() {
     let p = EventPayload::PlayerAliveSet {
         player_name: "Yash".to_string(),
         is_alive: false,
+        secretly_alive: false,
         cleared_effects: vec![],
     };
     assert_eq!(describe_event(&p), "Yash died");
@@ -850,6 +923,7 @@ fn set_alive(state: &GameState, name: &str, is_alive: bool) -> GameState {
             EventPayload::PlayerAliveSet {
                 player_name: name.to_string(),
                 is_alive,
+                secretly_alive: false,
                 cleared_effects: vec![],
             },
         ),
@@ -864,13 +938,29 @@ fn phase_transitions_and_day_counting() {
     assert_eq!(state.day_number, 0);
     assert!(state.is_first_night);
 
-    let day = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let day = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     assert_eq!(day.phase, Phase::Day);
     assert_eq!(day.day_number, 1);
     assert_eq!(day.current_night_step, "Dawn");
     assert!(day.is_first_night); // untouched until a night begins
 
-    let night = apply(&day, &evt(&day, EventPayload::NightBegan));
+    let night = apply(
+        &day,
+        &evt(
+            &day,
+            EventPayload::NightBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     assert_eq!(night.phase, Phase::Night);
     assert_eq!(night.current_night_step, "Dusk");
     assert!(!night.is_first_night); // a night after a day is never the first
@@ -882,6 +972,7 @@ fn phase_transitions_and_day_counting() {
             &night,
             EventPayload::NightStepSet {
                 step: "Dawn".to_string(),
+                cleared_effects: vec![],
             },
         ),
     );
@@ -892,6 +983,7 @@ fn phase_transitions_and_day_counting() {
             &via_step,
             EventPayload::NightStepSet {
                 step: "Poisoner".to_string(),
+                cleared_effects: vec![],
             },
         ),
     );
@@ -907,17 +999,25 @@ fn night_deaths_queue_for_announcement_and_day_deaths_do_not() {
     // Night kill -> queued (once, even if re-marked dead).
     let state = set_alive(&state, "Alice", false);
     let state = set_alive(&state, "Alice", false);
-    assert_eq!(state.deaths_to_announce, vec!["Alice"]);
+    assert_eq!(state.deaths_to_announce(), vec!["Alice"]);
 
     // Revival takes the death back off the queue.
     let state = set_alive(&state, "Alice", true);
-    assert!(state.deaths_to_announce.is_empty());
+    assert!(state.deaths_to_announce().is_empty());
 
     // A daytime death is public — nothing to announce.
     let state = set_alive(&state, "Alice", false);
-    let day = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let day = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     let day = set_alive(&day, "Bob", false);
-    assert_eq!(day.deaths_to_announce, vec!["Alice"]);
+    assert_eq!(day.deaths_to_announce(), vec!["Alice"]);
 
     // Announcing checks the player off; renames follow; removal drops them.
     let announced = apply(
@@ -929,7 +1029,7 @@ fn night_deaths_queue_for_announcement_and_day_deaths_do_not() {
             },
         ),
     );
-    assert!(announced.deaths_to_announce.is_empty());
+    assert!(announced.deaths_to_announce().is_empty());
 
     let renamed = apply(
         &day,
@@ -941,7 +1041,7 @@ fn night_deaths_queue_for_announcement_and_day_deaths_do_not() {
             },
         ),
     );
-    assert_eq!(renamed.deaths_to_announce, vec!["Alicia"]);
+    assert_eq!(renamed.deaths_to_announce(), vec!["Alicia"]);
 
     let removed = apply(
         &day,
@@ -952,7 +1052,7 @@ fn night_deaths_queue_for_announcement_and_day_deaths_do_not() {
             },
         ),
     );
-    assert!(removed.deaths_to_announce.is_empty());
+    assert!(removed.deaths_to_announce().is_empty());
 }
 
 #[test]
@@ -968,7 +1068,15 @@ fn nominations_resolve_the_chopping_block() {
     ] {
         state = add_player(&state, n, r, "good");
     }
-    let state = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     let nominate = |state: &GameState, nominee: &str, voters: &[&str], votes: u32| {
         apply(
             state,
@@ -978,6 +1086,8 @@ fn nominations_resolve_the_chopping_block() {
                     player_name: nominee.to_string(),
                     voters: voters.iter().map(|v| v.to_string()).collect(),
                     votes,
+                    nominator: None,
+                    outcome: None,
                 },
             ),
         )
@@ -986,44 +1096,52 @@ fn nominations_resolve_the_chopping_block() {
     // Below threshold: nothing happens.
     let state = nominate(&state, "Alice", &["Bob", "Carol"], 2);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::BlockUnchanged
     );
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
 
     // Meets threshold on an empty block: on the block.
     let state = nominate(&state, "Bob", &["Alice", "Carol", "Dave"], 3);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::OnTheBlock
     );
-    assert_eq!(state.chopping_block.as_ref().unwrap().player_name, "Bob");
-    assert_eq!(state.chopping_block.as_ref().unwrap().votes, Some(3));
+    assert_eq!(state.chopping_block().unwrap().player_name, "Bob");
+    assert_eq!(state.chopping_block().unwrap().votes, Some(3));
 
     // Fewer votes than the block: unchanged.
     let state = nominate(&state, "Carol", &["Alice", "Bob", "Erin"], 3 - 1);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::BlockUnchanged
     );
-    assert_eq!(state.chopping_block.as_ref().unwrap().player_name, "Bob");
+    assert_eq!(state.chopping_block().unwrap().player_name, "Bob");
 
     // Tie: the block empties (no one is executed on a tie).
     let state = nominate(&state, "Dave", &["Alice", "Bob", "Erin"], 3);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::TieBlockEmptied
     );
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
 
     // Beat: takes the (re-)block.
     let state = nominate(&state, "Erin", &["Alice", "Bob", "Carol", "Dave"], 4);
-    assert_eq!(state.chopping_block.as_ref().unwrap().player_name, "Erin");
+    assert_eq!(state.chopping_block().unwrap().player_name, "Erin");
 
     // Night clears the day's nomination record and the block.
-    let night = apply(&state, &evt(&state, EventPayload::NightBegan));
-    assert!(night.nominations_today.is_empty());
-    assert!(night.chopping_block.is_none());
+    let night = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::NightBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
+    assert!(night.nominations_today().is_empty());
+    assert!(night.chopping_block().is_none());
 }
 
 #[test]
@@ -1040,7 +1158,15 @@ fn a_tie_stands_for_the_rest_of_the_day() {
     ] {
         state = add_player(&state, n, r, "good");
     }
-    let state = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     let nominate = |state: &GameState, nominee: &str, votes: u32| {
         apply(
             state,
@@ -1050,6 +1176,8 @@ fn a_tie_stands_for_the_rest_of_the_day() {
                     player_name: nominee.to_string(),
                     voters: vec![],
                     votes,
+                    nominator: None,
+                    outcome: None,
                 },
             ),
         )
@@ -1061,39 +1189,55 @@ fn a_tie_stands_for_the_rest_of_the_day() {
 
     // Bob ties at 4: block empties but the count stands — it still takes 5.
     let state = nominate(&state, "Bob", 4);
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
     assert_eq!(state.tied_votes, Some(4));
     assert_eq!(state.votes_to_take_block(), 5);
 
     // Carol also gets 4: merely re-ties, nobody goes on the block.
     let state = nominate(&state, "Carol", 4);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::TieBlockEmptied
     );
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
     assert_eq!(state.tied_votes, Some(4));
 
     // Dave meets the base threshold (3) but not the standing 4: nothing.
     let state = nominate(&state, "Dave", 3);
     assert_eq!(
-        state.nominations_today.last().unwrap().outcome,
+        state.nominations_today().last().unwrap().outcome,
         NominationOutcome::BlockUnchanged
     );
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
 
     // Erin beats the standing tie: on the block, tie forgotten.
     let state = nominate(&state, "Erin", 5);
-    assert_eq!(state.chopping_block.as_ref().unwrap().player_name, "Erin");
+    assert_eq!(state.chopping_block().unwrap().player_name, "Erin");
     assert_eq!(state.tied_votes, None);
     assert_eq!(state.votes_to_take_block(), 6);
 
     // A standing tie resets at phase boundaries and on manual block changes.
     let tied = nominate(&state, "Frank", 5); // re-tie at 5
     assert_eq!(tied.tied_votes, Some(5));
-    let night = apply(&tied, &evt(&tied, EventPayload::NightBegan));
+    let night = apply(
+        &tied,
+        &evt(
+            &tied,
+            EventPayload::NightBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     assert_eq!(night.tied_votes, None);
-    let day = apply(&tied, &evt(&tied, EventPayload::DayBegan));
+    let day = apply(
+        &tied,
+        &evt(
+            &tied,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     assert_eq!(day.tied_votes, None);
     let cleared = apply(&tied, &evt(&tied, EventPayload::ChoppingBlockCleared));
     assert_eq!(cleared.tied_votes, None);
@@ -1117,7 +1261,15 @@ fn nominations_spend_dead_votes_and_beat_uncounted_blocks() {
     let state = add_player(&state, "Bob", "Chef", "good");
     let state = add_player(&state, "Carol", "Empath", "good");
     let state = set_alive(&state, "Bob", false);
-    let state = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
 
     // A manually-set block with no recorded votes is replaced by any
     // threshold-meeting vote (threshold: ceil(2/2) = 1).
@@ -1139,10 +1291,12 @@ fn nominations_spend_dead_votes_and_beat_uncounted_blocks() {
                 player_name: "Alice".to_string(),
                 voters: vec!["Bob".to_string(), "Carol".to_string()],
                 votes: 2,
+                nominator: None,
+                outcome: None,
             },
         ),
     );
-    assert_eq!(state.chopping_block.as_ref().unwrap().player_name, "Alice");
+    assert_eq!(state.chopping_block().unwrap().player_name, "Alice");
 
     // Dead Bob voted: his one dead vote is spent. Living Carol's isn't.
     assert!(state.get_player("Bob").unwrap().has_used_dead_vote);
@@ -1162,10 +1316,20 @@ fn execution_kills_publicly_and_clears_the_block() {
             EventPayload::StatusEffectAdded {
                 player_name: "Cara".to_string(),
                 effect: "Poisoned".to_string(),
+                source: None,
+                expires: None,
             },
         ),
     );
-    let state = apply(&state, &evt(&state, EventPayload::DayBegan));
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::DayBegan {
+                cleared_effects: vec![],
+            },
+        ),
+    );
     let state = apply(
         &state,
         &evt(
@@ -1183,15 +1347,16 @@ fn execution_kills_publicly_and_clears_the_block() {
             &state,
             EventPayload::PlayerExecuted {
                 player_name: "Pat".to_string(),
-                cleared_effects: vec![("Cara".to_string(), "Poisoned".to_string())],
+                result: ExecutionResult::Died,
+                cleared_effects: vec![cleared("Cara", "Poisoned", None)],
             },
         ),
     );
     assert!(!state.get_player("Pat").unwrap().is_alive);
     assert!(state.get_player("Cara").unwrap().status_effects.is_empty());
-    assert!(state.chopping_block.is_none());
+    assert!(state.chopping_block().is_none());
     // Executions are public: nothing queues for announcement.
-    assert!(state.deaths_to_announce.is_empty());
+    assert!(state.deaths_to_announce().is_empty());
 }
 
 #[test]
@@ -1414,6 +1579,7 @@ fn step(state: &GameState, name: &str) -> GameState {
             state,
             EventPayload::NightStepSet {
                 step: name.to_string(),
+                cleared_effects: vec![],
             },
         ),
     )
@@ -1428,6 +1594,8 @@ fn nominate(state: &GameState, name: &str) -> GameState {
                 player_name: name.to_string(),
                 voters: vec![],
                 votes: 0,
+                nominator: None,
+                outcome: None,
             },
         ),
     )
@@ -1464,13 +1632,13 @@ fn stepping_back_from_dawn_resumes_the_same_night() {
     assert_eq!(back.phase, Phase::Night);
     assert_eq!(back.day_number, 0);
     assert!(back.is_first_night);
-    assert_eq!(back.deaths_to_announce, vec!["Bob"]);
+    assert_eq!(back.deaths_to_announce(), vec!["Bob"]);
 
     // Once the day is under way, leaving it is a new night.
     let night = step(&nominate(&step(&state, "Dawn"), "Alice"), "Imp");
     assert_eq!(night.day_number, 1);
     assert!(!night.is_first_night);
-    assert!(night.deaths_to_announce.is_empty());
+    assert!(night.deaths_to_announce().is_empty());
 }
 
 #[test]
@@ -1479,7 +1647,7 @@ fn marking_a_dead_player_dead_again_is_not_a_new_death() {
     let state = add_player(&state, "Alice", "Imp", "evil");
     let state = set_alive(&step(&state, "Dawn"), "Alice", false);
     let night = set_alive(&step(&state, "Dusk"), "Alice", false);
-    assert!(night.deaths_to_announce.is_empty());
+    assert!(night.deaths_to_announce().is_empty());
 }
 
 #[test]
@@ -1515,4 +1683,80 @@ fn travelers_do_not_count_toward_the_two_player_ending() {
         .game_over_hint()
         .unwrap()
         .contains("evil may have won"));
+}
+
+#[test]
+fn stepping_back_from_dawn_restores_what_dawn_cleared() {
+    let state = game_with_roles(&["Monk", "Chef", "Imp"]);
+    let state = add_player(&state, "Moe", "Monk", "good");
+    let state = add_player(&state, "Cara", "Chef", "good");
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::StatusEffectAdded {
+                player_name: "Cara".to_string(),
+                effect: "Safe".to_string(),
+                source: Some("Moe".to_string()),
+                expires: Some(Expiry::Dawn),
+            },
+        ),
+    );
+    let dawn = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::NightStepSet {
+                step: "Dawn".to_string(),
+                cleared_effects: state.effects_expiring_at_step("Dawn"),
+            },
+        ),
+    );
+    assert!(dawn.get_player("Cara").unwrap().status_effects.is_empty());
+    let back = step(&dawn, "Imp");
+    assert_eq!(back.get_player("Cara").unwrap().effect_names(), ["Safe"]);
+}
+
+/// A recorded outcome stands even if today's rules would decide otherwise;
+/// older events without one are worked out on replay.
+#[test]
+fn recorded_vote_outcomes_are_not_recalculated() {
+    let state = game_with_roles(&["Imp", "Chef"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+    let state = add_player(&state, "Bob", "Chef", "good");
+    let state = step(&state, "Dawn");
+    let vote = |outcome| {
+        let event = EventPayload::NominationRecorded {
+            player_name: "Alice".to_string(),
+            voters: vec![],
+            votes: 0,
+            nominator: None,
+            outcome,
+        };
+        apply(&state, &evt(&state, event)).chopping_block()
+    };
+    assert!(vote(Some(NominationOutcome::OnTheBlock)).is_some());
+    assert!(vote(None).is_none());
+}
+
+/// References follow the player, not the name: someone new taking a departed
+/// player's name inherits nothing.
+#[test]
+fn a_reused_name_is_a_different_player() {
+    let state = game_with_roles(&["Imp", "Chef"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+    let state = nominate(&step(&state, "Dawn"), "Alice");
+    let first = state.player_id("Alice");
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::PlayerRemoved {
+                player_name: "Alice".to_string(),
+            },
+        ),
+    );
+    let state = add_player(&state, "Alice", "Chef", "good");
+    assert_ne!(state.player_id("Alice"), first);
+    assert!(!state.was_nominated_today("Alice"));
 }

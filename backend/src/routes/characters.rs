@@ -10,6 +10,7 @@ use utoipa_axum::routes;
 use crate::app::{AppError, AppJson, AppResult, AppState};
 use crate::character::CharacterOut;
 use crate::events::EventPayload;
+use crate::game_state::GameState;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -17,6 +18,17 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(add_role))
         .routes(routes!(add_role_multi))
         .routes(routes!(remove_role))
+}
+
+/// Check that every name is a character in the game's script.
+fn require_roles(game: &GameState, names: &[String]) -> AppResult<()> {
+    let script = game
+        .get_script()
+        .ok_or_else(|| AppError::internal("No script loaded"))?;
+    match names.iter().find(|n| script.get_character(n).is_none()) {
+        Some(name) => Err(AppError::bad_request(format!("Role not found: {name}"))),
+        None => Ok(()),
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -71,23 +83,14 @@ async fn add_role(
     State(state): State<AppState>,
     AppJson(req): AppJson<AddRoleRequest>,
 ) -> AppResult<Json<AddRoleResponse>> {
-    let game = state.manager.get_state().await?;
-    let script = game
-        .get_script()
-        .ok_or_else(|| AppError::internal("No script loaded"))?;
-    if script.get_character(&req.name).is_none() {
-        return Err(AppError::bad_request(format!(
-            "Role not found: {}",
-            req.name
-        )));
-    }
-
     let new_state = state
         .manager
-        .dispatch(EventPayload::RoleIncluded {
-            name: req.name.clone(),
+        .execute(|game| {
+            require_roles(game, std::slice::from_ref(&req.name))?;
+            Ok::<_, AppError>(Some(EventPayload::RoleIncluded { name: req.name }))
         })
-        .await?;
+        .await?
+        .after;
     Ok(Json(AddRoleResponse {
         status: "success".to_string(),
         included_roles: new_state.included_role_names.clone(),
@@ -117,21 +120,13 @@ async fn add_role_multi(
     State(state): State<AppState>,
     AppJson(req): AppJson<AddRoleMultiRequest>,
 ) -> AppResult<Json<AddRoleMultiResponse>> {
-    let game = state.manager.get_state().await?;
-    let script = game
-        .get_script()
-        .ok_or_else(|| AppError::internal("No script loaded"))?;
-
-    for name in &req.names {
-        if script.get_character(name).is_none() {
-            return Err(AppError::bad_request(format!("Role not found: {name}")));
-        }
-    }
-
     let added_count = req.names.len();
     state
         .manager
-        .dispatch(EventPayload::RolesIncluded { names: req.names })
+        .execute(|game| {
+            require_roles(game, &req.names)?;
+            Ok::<_, AppError>(Some(EventPayload::RolesIncluded { names: req.names }))
+        })
         .await?;
     Ok(Json(AddRoleMultiResponse {
         status: "success".to_string(),
@@ -159,26 +154,24 @@ async fn remove_role(
     State(state): State<AppState>,
     AppJson(req): AppJson<RemoveRoleRequest>,
 ) -> AppResult<Json<AddRoleResponse>> {
-    let game = state.manager.get_state().await?;
-    let normalized = req.name.to_lowercase();
-    let normalized = normalized.trim();
-    let present = game
-        .included_role_names
-        .iter()
-        .any(|r| r.to_lowercase().trim() == normalized);
-    if !present {
-        return Err(AppError::not_found(format!(
-            "Role not in game: {}",
-            req.name
-        )));
-    }
-
+    let normalized = req.name.trim().to_lowercase();
     let new_state = state
         .manager
-        .dispatch(EventPayload::RoleRemoved {
-            name: req.name.clone(),
+        .execute(|game| {
+            if !game
+                .included_role_names
+                .iter()
+                .any(|r| r.trim().to_lowercase() == normalized)
+            {
+                return Err(AppError::not_found(format!(
+                    "Role not in game: {}",
+                    req.name
+                )));
+            }
+            Ok(Some(EventPayload::RoleRemoved { name: req.name }))
         })
-        .await?;
+        .await?
+        .after;
     Ok(Json(AddRoleResponse {
         status: "success".to_string(),
         included_roles: new_state.included_role_names.clone(),

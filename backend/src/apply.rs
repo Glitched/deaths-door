@@ -1,95 +1,79 @@
 //! Pure functions to apply events to game state.
+//!
+//! Events name players as they were called at the time; names are resolved to
+//! IDs against the state each event applies to.
 
 use crate::error::GameError;
-use crate::events::{EventPayload, GameEvent};
+use crate::events::{ClearedEffect, EventPayload, GameEvent};
 use crate::game_state::{
-    ChoppingBlock, GameState, Nomination, NominationOutcome, Phase, PlayerState,
+    normalize, BeforeDawn, BlockRecord, ExecutionRecord, ExecutionResult, ExileRecord, GameState,
+    NominationOutcome, NominationRecord, Phase, PlayerState, StepTransition,
 };
-
-fn normalize(s: &str) -> String {
-    s.to_lowercase().trim().to_string()
-}
+use crate::status_effect::{PlayerId, StatusEffect, IS_THE_LUNATIC};
 
 /// Remove the first role matching `name` (case-insensitive) from `roles`.
-fn remove_first_role(roles: &mut Vec<String>, name: &str) {
+fn remove_first_role(roles: &mut Vec<String>, name: &str) -> bool {
     let normalized = normalize(name);
-    if let Some(idx) = roles.iter().position(|r| normalize(r) == normalized) {
+    let found = roles.iter().position(|r| normalize(r) == normalized);
+    if let Some(idx) = found {
         roles.remove(idx);
     }
+    found.is_some()
 }
 
-/// Apply a single event to produce a new game state. Pure function.
+/// Apply a single event to produce a new game state. Pure function. Events
+/// naming unknown players are no-ops, so replay never fails.
 pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
+    let mut next = state.clone();
     match &event.payload {
         EventPayload::GameCreated { script_name } => {
-            let mut next = GameState::initial(event.game_id, script_name.clone());
-            next.version = state.version + 1;
-            next
+            next = GameState::initial(event.game_id, script_name.clone());
         }
 
-        EventPayload::NightStepSet { step } => {
-            let mut next = state.clone();
+        EventPayload::NightStepSet {
+            step,
+            cleared_effects,
+        } => {
             next.current_night_step = step.clone();
             // The phase follows the bookmark ("Dawn" is the day marker), so
             // clients driving raw steps get the same day cycle as
             // `DayBegan`/`NightBegan`.
-            if step.as_str() == "Dawn" {
-                if !state.is_day() {
-                    enter_day(&mut next);
-                }
-            } else if state.is_day() && step.as_str() != "Dusk" && day_is_untouched(state) {
-                // Stepping back from Dawn to an earlier step before anything
-                // happened is a correction: resume the same night.
-                next.phase = Phase::Night;
-                next.day_number = next.day_number.saturating_sub(1);
-                next.tied_votes = None;
-            } else {
-                if state.is_day() {
+            match state.step_transition(step) {
+                StepTransition::NewDay => next.enter_day(cleared_effects),
+                StepTransition::NewNight => {
                     next.is_first_night = false;
+                    next.enter_night(cleared_effects);
                 }
-                enter_night(&mut next);
+                StepTransition::BackToNight => next.resume_night(),
+                StepTransition::None => {
+                    if !next.is_day() {
+                        next.clear_block();
+                    }
+                }
             }
-            next.version += 1;
-            next
         }
 
-        EventPayload::FirstNightSet { is_first_night } => {
-            let mut next = state.clone();
+        EventPayload::FirstNightSet {
+            is_first_night,
+            cleared_effects,
+        } => {
             next.is_first_night = *is_first_night;
             next.current_night_step = "Dusk".to_string();
-            enter_night(&mut next);
-            next.version += 1;
-            next
+            next.enter_night(cleared_effects);
         }
 
         EventPayload::RoleVisibilitySet {
             should_reveal_roles,
-        } => {
-            let mut next = state.clone();
-            next.should_reveal_roles = *should_reveal_roles;
-            next.version += 1;
-            next
-        }
+        } => next.should_reveal_roles = *should_reveal_roles,
 
-        EventPayload::RoleIncluded { name } => {
-            let mut next = state.clone();
-            next.included_role_names.push(name.clone());
-            next.version += 1;
-            next
-        }
+        EventPayload::RoleIncluded { name } => next.included_role_names.push(name.clone()),
 
         EventPayload::RolesIncluded { names } => {
-            let mut next = state.clone();
             next.included_role_names.extend(names.iter().cloned());
-            next.version += 1;
-            next
         }
 
         EventPayload::RoleRemoved { name } => {
-            let mut next = state.clone();
             remove_first_role(&mut next.included_role_names, name);
-            next.version += 1;
-            next
         }
 
         EventPayload::PlayerAdded {
@@ -97,368 +81,427 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             character_name,
             alignment,
         } => {
-            let mut next = state.clone();
             // Remove the assigned character from the pool.
             remove_first_role(&mut next.included_role_names, character_name);
-            next.players.push(PlayerState::new(
-                player_name.clone(),
-                character_name.clone(),
-                alignment.clone(),
-            ));
-            next.version += 1;
-            next
+            next.seat_player(player_name, character_name, alignment);
         }
 
         EventPayload::TravelerAdded {
             player_name,
             traveler_name,
             alignment,
-        } => {
-            let mut next = state.clone();
-            next.players.push(PlayerState::new(
-                player_name.clone(),
-                traveler_name.clone(),
-                alignment.clone(),
-            ));
-            next.version += 1;
-            next
-        }
+        } => next.seat_player(player_name, traveler_name, alignment),
 
         EventPayload::PlayerRemoved { player_name } => {
-            let mut next = state.clone();
             if let Some(idx) = next.players.iter().position(|p| &p.name == player_name) {
-                let removed = next.players.remove(idx);
                 // Travelers are chosen directly, never drawn from the pool, so
                 // they don't go back into it either.
-                let is_traveler = state
-                    .get_script()
-                    .is_some_and(|s| s.get_traveler(&removed.character_name).is_some());
-                if !is_traveler {
+                let returns_to_pool = !state.is_traveler(&state.players[idx]);
+                let removed = next.players.remove(idx);
+                if returns_to_pool {
                     next.included_role_names.push(removed.character_name);
                 }
+                next.forget_player(removed.id);
             }
-            clear_chopping_block_for(&mut next, player_name);
-            next.deaths_to_announce.retain(|n| n != player_name);
-            next.recent_deaths.retain(|n| n != player_name);
-            next.version += 1;
-            next
         }
 
         EventPayload::PlayerRenamed { old_name, new_name } => {
-            let mut next = state.replace_player(old_name, |p| p.name = new_name.clone());
-            if let Some(block) = &mut next.chopping_block {
-                if &block.player_name == old_name {
-                    block.player_name = new_name.clone();
-                }
-            }
-            for name in next
-                .deaths_to_announce
-                .iter_mut()
-                .chain(next.recent_deaths.iter_mut())
-                .chain(next.executed_today.iter_mut())
-            {
-                if name == old_name {
-                    *name = new_name.clone();
-                }
-            }
-            for nomination in next.nominations_today.iter_mut() {
-                if &nomination.player_name == old_name {
-                    nomination.player_name = new_name.clone();
-                }
-                for voter in nomination.voters.iter_mut() {
-                    if voter == old_name {
-                        *voter = new_name.clone();
-                    }
-                }
-            }
-            next.version += 1;
-            next
+            next.update_player(old_name, |p| p.name = new_name.clone());
         }
 
-        EventPayload::CharactersSwapped { name1, name2 } => {
-            let mut next = state.clone();
-            let c1 = next.get_player(name1).map(|p| p.character_name.clone());
-            let c2 = next.get_player(name2).map(|p| p.character_name.clone());
-            if let (Some(c1), Some(c2)) = (c1, c2) {
-                if let Some(p1) = next.players.iter_mut().find(|p| &p.name == name1) {
-                    p1.character_name = c2;
-                }
-                if let Some(p2) = next.players.iter_mut().find(|p| &p.name == name2) {
-                    p2.character_name = c1;
+        EventPayload::CharactersSwapped {
+            name1,
+            name2,
+            swap_alignments,
+        } => {
+            if let (Some(p1), Some(p2)) = (state.get_player(name1), state.get_player(name2)) {
+                for (target, from) in [(name1, p2), (name2, p1)] {
+                    next.update_player(target, |p| {
+                        p.character_name = from.character_name.clone();
+                        if *swap_alignments {
+                            p.alignment = from.alignment.clone();
+                        }
+                    });
                 }
             }
-            next.version += 1;
-            next
+        }
+
+        EventPayload::CharacterChanged {
+            player_name,
+            character_name,
+            alignment,
+            cleared_effects,
+        } => {
+            next.clear_effects(cleared_effects);
+            if let Some(player) = state.get_player(player_name) {
+                if state.is_setup() {
+                    // Still dealing: trade the old character for one in the pool.
+                    if remove_first_role(&mut next.included_role_names, character_name) {
+                        next.included_role_names.push(player.character_name.clone());
+                    }
+                } else {
+                    next.day
+                        .former_characters
+                        .push(player.character_name.clone());
+                }
+            }
+            next.update_player(player_name, |p| {
+                p.character_name = character_name.clone();
+                p.alignment = alignment.clone();
+            });
+        }
+
+        EventPayload::PlayersReordered { names } => {
+            // Stable, so anyone missing from the list keeps their place after it.
+            next.players.sort_by_key(|p| {
+                names
+                    .iter()
+                    .position(|n| n == &p.name)
+                    .unwrap_or(names.len())
+            });
         }
 
         EventPayload::PlayerAliveSet {
             player_name,
             is_alive,
+            secretly_alive,
             cleared_effects,
         } => {
-            // Re-marking a dead player dead is not a new death.
-            let died = !*is_alive && state.get_player(player_name).is_some_and(|p| p.is_alive);
-            let mut next = state.replace_player(player_name, |p| p.is_alive = *is_alive);
-            // Apply cascading effect removals.
-            for (target_name, effect) in cleared_effects {
-                next = next.replace_player(target_name, |p| {
-                    p.status_effects.retain(|e| e != effect);
+            if *is_alive {
+                next.update_player(player_name, |p| {
+                    p.is_alive = true;
+                    p.secretly_alive = false;
                 });
-            }
-            if !*is_alive {
-                // A dead player can't be executed; their block resolves.
-                clear_chopping_block_for(&mut next, player_name);
-                // Night deaths are secret until announced at dawn (day deaths
-                // are public as they happen).
-                if died {
-                    next.recent_deaths.push(player_name.clone());
-                    if next.phase == Phase::Night {
-                        next.deaths_to_announce.push(player_name.clone());
-                    }
+                if let Some(id) = state.player_id(player_name) {
+                    // A revived player has no death to announce.
+                    next.unannounced.retain(|p| *p != id);
+                    next.day.deaths.retain(|p| *p != id);
                 }
             } else {
-                // A revived player has no death to announce.
-                next.deaths_to_announce.retain(|n| n != player_name);
-                next.recent_deaths.retain(|n| n != player_name);
+                next.kill(player_name, *secretly_alive, true);
             }
-            next.version += 1;
-            next
+            next.clear_effects(cleared_effects);
         }
 
         EventPayload::DeadVoteUsedSet {
             player_name,
             has_used_dead_vote,
-        } => {
-            let mut next =
-                state.replace_player(player_name, |p| p.has_used_dead_vote = *has_used_dead_vote);
-            next.version += 1;
-            next
-        }
+        } => next.update_player(player_name, |p| p.has_used_dead_vote = *has_used_dead_vote),
 
         EventPayload::PlayerAlignmentSet {
             player_name,
             alignment,
-        } => {
-            let mut next = state.replace_player(player_name, |p| p.alignment = alignment.clone());
-            next.version += 1;
-            next
-        }
+        } => next.update_player(player_name, |p| p.alignment = alignment.clone()),
 
         EventPayload::StatusEffectAdded {
             player_name,
             effect,
+            source,
+            expires,
         } => {
-            let mut next = state.replace_player(player_name, |p| {
-                if !p.status_effects.contains(effect) {
-                    p.status_effects.push(effect.clone());
+            let source = source.as_ref().and_then(|s| state.player_id(s));
+            next.update_player(player_name, |p| {
+                // The Lunatic holds an evil character but is good.
+                if effect.eq_ignore_ascii_case(IS_THE_LUNATIC) {
+                    p.alignment = "good".to_string();
+                }
+                match p
+                    .status_effects
+                    .iter_mut()
+                    .find(|e| &e.name == effect && e.source == source)
+                {
+                    Some(existing) => existing.expires = *expires,
+                    None => p.status_effects.push(StatusEffect {
+                        name: effect.clone(),
+                        source,
+                        expires: *expires,
+                    }),
                 }
             });
-            next.version += 1;
-            next
         }
 
         EventPayload::StatusEffectRemoved {
             player_name,
             effect,
+            source,
         } => {
-            let mut next = state.replace_player(player_name, |p| {
-                p.status_effects.retain(|e| e != effect);
+            let source_id = source.as_ref().and_then(|s| state.player_id(s));
+            next.update_player(player_name, |p| {
+                p.status_effects
+                    .retain(|e| &e.name != effect || (source.is_some() && e.source != source_id));
             });
-            next.version += 1;
-            next
         }
 
-        EventPayload::DemonBluffsSet { bluffs } => {
-            let mut next = state.clone();
-            next.demon_bluffs = bluffs.clone();
-            next.version += 1;
-            next
-        }
+        EventPayload::DemonBluffsSet { bluffs } => next.demon_bluffs = bluffs.clone(),
 
         EventPayload::ChoppingBlockSet { player_name, votes } => {
-            let mut next = state.clone();
-            next.chopping_block = Some(ChoppingBlock {
-                player_name: player_name.clone(),
+            next.block = state.player_id(player_name).map(|player| BlockRecord {
+                player,
                 votes: *votes,
             });
             // Manual override: the storyteller's block replaces any standing tie.
             next.tied_votes = None;
-            next.version += 1;
-            next
         }
 
-        EventPayload::ChoppingBlockCleared => {
-            let mut next = state.clone();
-            next.chopping_block = None;
-            next.tied_votes = None;
-            next.version += 1;
-            next
-        }
+        EventPayload::ChoppingBlockCleared => next.clear_block(),
 
-        EventPayload::DayBegan => {
-            let mut next = state.clone();
+        EventPayload::DayBegan { cleared_effects } => {
             next.current_night_step = "Dawn".to_string();
-            enter_day(&mut next);
-            next.version += 1;
-            next
+            next.enter_day(cleared_effects);
         }
 
-        EventPayload::NightBegan => {
-            let mut next = state.clone();
+        EventPayload::NightBegan { cleared_effects } => {
             next.current_night_step = "Dusk".to_string();
             // The first night is the one the game starts in; a night begun
             // after any day is a later night.
             next.is_first_night = next.day_number == 0;
-            enter_night(&mut next);
-            next.version += 1;
-            next
+            next.enter_night(cleared_effects);
         }
 
         EventPayload::DeathAnnounced { player_name } => {
-            let mut next = state.clone();
-            next.deaths_to_announce.retain(|n| n != player_name);
-            next.version += 1;
-            next
+            if let Some(id) = state.player_id(player_name) {
+                next.unannounced.retain(|p| *p != id);
+            }
         }
 
         EventPayload::NominationRecorded {
             player_name,
             voters,
             votes,
+            nominator,
+            outcome,
         } => {
-            let mut next = state.clone();
+            // Older logs don't carry the outcome; work it out.
+            let outcome = outcome.unwrap_or_else(|| state.resolve_votes(*votes));
             // Dead voters spend their one dead vote.
             for voter in voters {
-                next = next.replace_player(voter, |p| {
+                next.update_player(voter, |p| {
                     if !p.is_alive {
                         p.has_used_dead_vote = true;
                     }
                 });
             }
-            let outcome = resolve_nomination(&mut next, player_name, *votes);
-            next.nominations_today.push(Nomination {
-                player_name: player_name.clone(),
-                votes: *votes,
-                voters: voters.clone(),
-                outcome,
-            });
-            next.version += 1;
-            next
+            if let Some(player) = state.player_id(player_name) {
+                match outcome {
+                    NominationOutcome::OnTheBlock => {
+                        next.block = Some(BlockRecord {
+                            player,
+                            votes: Some(*votes),
+                        });
+                        next.tied_votes = None;
+                    }
+                    NominationOutcome::TieBlockEmptied => {
+                        next.block = None;
+                        next.tied_votes = Some(*votes);
+                    }
+                    NominationOutcome::BlockUnchanged
+                    | NominationOutcome::Exiled
+                    | NominationOutcome::ExileFailed => {}
+                }
+                next.nominations.push(NominationRecord {
+                    player,
+                    nominator: nominator.as_ref().and_then(|n| state.player_id(n)),
+                    votes: *votes,
+                    voters: ids(state, voters),
+                    outcome,
+                });
+            }
+        }
+
+        EventPayload::ExileRecorded {
+            player_name,
+            supporters,
+            votes,
+            exiled,
+            cleared_effects,
+            ..
+        } => {
+            if let Some(player) = state.player_id(player_name) {
+                next.exiles.push(ExileRecord {
+                    player,
+                    supporters: ids(state, supporters),
+                    votes: *votes,
+                    exiled: *exiled,
+                });
+                if *exiled {
+                    next.kill(player_name, false, false);
+                }
+            }
+            next.clear_effects(cleared_effects);
         }
 
         EventPayload::PlayerExecuted {
             player_name,
+            result,
             cleared_effects,
         } => {
-            let was_alive = state.get_player(player_name).is_some_and(|p| p.is_alive);
-            let mut next = state.replace_player(player_name, |p| p.is_alive = false);
-            next.executed_today = Some(player_name.clone());
-            if was_alive {
-                next.recent_deaths.push(player_name.clone());
-            }
-            for (target_name, effect) in cleared_effects {
-                next = next.replace_player(target_name, |p| {
-                    p.status_effects.retain(|e| e != effect);
+            if let Some(player) = state.player_id(player_name) {
+                next.day.executions.push(ExecutionRecord {
+                    player,
+                    result: *result,
                 });
             }
-            // Executions are public: the block resolves and there is nothing
-            // to announce at dawn.
-            clear_chopping_block_for(&mut next, player_name);
-            next.version += 1;
-            next
+            next.day.ended = true;
+            // The block resolves whether or not the player died.
+            next.clear_block();
+            match result {
+                ExecutionResult::Died => next.kill(player_name, false, false),
+                ExecutionResult::AppearsDead => next.kill(player_name, true, false),
+                ExecutionResult::Survived => {}
+            }
+            next.clear_effects(cleared_effects);
         }
 
-        EventPayload::GameEnded { winner } => {
-            let mut next = state.clone();
-            next.winner = Some(winner.clone());
-            next.version += 1;
-            next
+        EventPayload::DayEnded => {
+            next.day.ended = true;
+            next.clear_block();
+        }
+
+        EventPayload::GameEnded { winner } => next.winner = Some(winner.clone()),
+    }
+    next.version = state.version + 1;
+    next
+}
+
+fn ids(state: &GameState, names: &[String]) -> Vec<PlayerId> {
+    names.iter().filter_map(|n| state.player_id(n)).collect()
+}
+
+/// In-place updates used while building the next state.
+impl GameState {
+    fn update_player(&mut self, name: &str, update: impl FnOnce(&mut PlayerState)) {
+        if let Some(player) = self.players.iter_mut().find(|p| p.name == name) {
+            update(player);
         }
     }
-}
 
-/// Enter a new day: count it and start its records fresh.
-fn enter_day(state: &mut GameState) {
-    state.phase = Phase::Day;
-    state.day_number += 1;
-    state.tied_votes = None;
-    state.nominations_today.clear();
-    state.executed_today = None;
-    state.recent_deaths.clear();
-}
-
-/// Enter the night (or stay in it), resolving everything that only exists
-/// during the day.
-fn enter_night(state: &mut GameState) {
-    if state.is_day() {
-        // The town has lived through the day; anything still queued from the
-        // previous night is no longer news.
-        state.deaths_to_announce.clear();
+    fn seat_player(&mut self, name: &str, character: &str, alignment: &str) {
+        self.players.push(PlayerState::new(
+            self.next_player_id,
+            name.to_string(),
+            character.to_string(),
+            alignment.to_string(),
+        ));
+        self.next_player_id += 1;
     }
-    state.phase = Phase::Night;
-    state.chopping_block = None;
-    state.tied_votes = None;
-    state.nominations_today.clear();
-    state.executed_today = None;
-}
 
-/// Whether nothing has been put to the town yet today.
-fn day_is_untouched(state: &GameState) -> bool {
-    state.nominations_today.is_empty()
-        && state.chopping_block.is_none()
-        && state.executed_today.is_none()
-}
+    fn forget_player(&mut self, id: PlayerId) {
+        if self.block.as_ref().is_some_and(|b| b.player == id) {
+            self.block = None;
+        }
+        self.unannounced.retain(|p| *p != id);
+        self.day.deaths.retain(|p| *p != id);
+        // Reminders they placed stay, without a source.
+        for effect in self
+            .players
+            .iter_mut()
+            .flat_map(|p| p.status_effects.iter_mut())
+        {
+            if effect.source == Some(id) {
+                effect.source = None;
+            }
+        }
+    }
 
-/// Apply a confirmed nomination's vote count to the chopping block.
-///
-/// The count to beat is the "standing" count: the current block's votes, or —
-/// when an earlier tie emptied the block — the count it tied at, which stands
-/// for the rest of the day. Meeting the execution threshold AND beating the
-/// standing count takes the block; exactly matching it (block holder or
-/// standing tie alike) means nobody is on the block and the tie persists;
-/// anything less changes nothing. A block whose vote count was never recorded
-/// (set manually without votes) is replaced by any threshold-meeting vote and
-/// can't be tied.
-fn resolve_nomination(state: &mut GameState, nominee: &str, votes: u32) -> NominationOutcome {
-    let threshold = state.execution_threshold() as u32;
-    let unknown_count_block = state
-        .chopping_block
-        .as_ref()
-        .is_some_and(|b| b.votes.is_none());
-    let standing = state
-        .chopping_block
-        .as_ref()
-        .and_then(|b| b.votes)
-        .or(state.tied_votes);
-    let beats_standing = match standing {
-        _ if unknown_count_block => true,
-        Some(current) => votes > current,
-        None => true,
-    };
-    if votes >= threshold && beats_standing {
-        state.chopping_block = Some(ChoppingBlock {
-            player_name: nominee.to_string(),
-            votes: Some(votes),
+    /// Mark a player dead. A night death stays secret until announced at dawn
+    /// if `can_be_secret`; other deaths are public as they happen. With
+    /// `secretly_alive` the player only registers as dead.
+    fn kill(&mut self, name: &str, secretly_alive: bool, can_be_secret: bool) {
+        let Some(player) = self.players.iter_mut().find(|p| p.name == name) else {
+            return;
+        };
+        let id = player.id;
+        let seemed_alive = player.is_alive;
+        let was_alive = player.is_truly_alive();
+        player.is_alive = false;
+        player.secretly_alive = secretly_alive && was_alive;
+        // Re-marking a dead player dead is not a new death.
+        if was_alive && !self.day.deaths.contains(&id) {
+            self.day.deaths.push(id);
+        }
+        if seemed_alive && can_be_secret && self.phase == Phase::Night {
+            self.unannounced.push(id);
+        }
+        // Their block resolves with the death.
+        if self.block.as_ref().is_some_and(|b| b.player == id) {
+            self.block = None;
+        }
+    }
+
+    fn clear_block(&mut self) {
+        self.block = None;
+        self.tied_votes = None;
+    }
+
+    /// Remove reminders, returning what was removed from whom.
+    fn clear_effects(&mut self, cleared: &[ClearedEffect]) -> Vec<(PlayerId, StatusEffect)> {
+        let mut removed = Vec::new();
+        for c in cleared {
+            let source = c.source.as_ref().and_then(|s| self.player_id(s));
+            self.update_player(&c.player_name, |p| {
+                let id = p.id;
+                p.status_effects.retain(|e| {
+                    let ends = e.name == c.effect && e.source == source;
+                    if ends {
+                        removed.push((id, e.clone()));
+                    }
+                    !ends
+                });
+            });
+        }
+        removed
+    }
+
+    /// Enter a new day: count it and start its records fresh.
+    fn enter_day(&mut self, cleared: &[ClearedEffect]) {
+        let expired = self.clear_effects(cleared);
+        self.phase = Phase::Day;
+        self.day_number += 1;
+        self.tied_votes = None;
+        self.nominations.clear();
+        self.exiles.clear();
+        self.before_dawn = Some(BeforeDawn {
+            day: std::mem::take(&mut self.day),
+            expired,
         });
-        state.tied_votes = None;
-        NominationOutcome::OnTheBlock
-    } else if matches!(standing, Some(current) if current == votes) {
-        state.chopping_block = None;
-        state.tied_votes = Some(votes);
-        NominationOutcome::TieBlockEmptied
-    } else {
-        NominationOutcome::BlockUnchanged
     }
-}
 
-/// Clear the chopping block if `player_name` is the player on it.
-fn clear_chopping_block_for(state: &mut GameState, player_name: &str) {
-    if state
-        .chopping_block
-        .as_ref()
-        .is_some_and(|b| b.player_name == player_name)
-    {
-        state.chopping_block = None;
+    /// Undo a dawn that was called too early.
+    fn resume_night(&mut self) {
+        self.phase = Phase::Night;
+        self.day_number = self.day_number.saturating_sub(1);
+        self.clear_block();
+        if let Some(before) = self.before_dawn.take() {
+            let since_dawn = std::mem::replace(&mut self.day, before.day);
+            self.day.deaths.extend(since_dawn.deaths);
+            self.day
+                .former_characters
+                .extend(since_dawn.former_characters);
+            for (id, effect) in before.expired {
+                if let Some(player) = self.players.iter_mut().find(|p| p.id == id) {
+                    if !player.status_effects.contains(&effect) {
+                        player.status_effects.push(effect);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enter the night (or stay in it), resolving everything that only exists
+    /// during the day.
+    fn enter_night(&mut self, cleared: &[ClearedEffect]) {
+        self.clear_effects(cleared);
+        self.clear_block();
+        if self.is_day() {
+            // The town has lived through the day; anything still queued from
+            // the previous night is no longer news.
+            self.unannounced.clear();
+            self.day.ended = true;
+            self.day.past_nominations = std::mem::take(&mut self.nominations);
+            self.exiles.clear();
+            self.before_dawn = None;
+        }
+        self.phase = Phase::Night;
     }
 }
 

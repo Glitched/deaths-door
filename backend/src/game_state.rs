@@ -1,15 +1,24 @@
 //! Immutable game state models for event sourcing.
+//!
+//! State refers to players by [`PlayerId`], so renames and seat changes never
+//! touch anything but the player. Events and the API use names; the `*_out`
+//! style accessors resolve IDs back to current names.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::alignment::Alignment;
 use crate::character::{Character, CharacterOut};
+use crate::character_type::CharacterType;
+use crate::events::ClearedEffect;
 use crate::night_step::NightStep;
 use crate::player::PlayerOut;
 use crate::script::Script;
 use crate::scripts::get_script_by_name;
-use crate::status_effect::StatusEffectOut;
+use crate::status_effect::{
+    EffectRule, Expiry, PlayerId, ReminderOut, StatusEffect, StatusEffectOut, IS_THE_DRUNK,
+    IS_THE_LUNATIC,
+};
 
 /// Day/night phase of the game. Nights are for character abilities (and
 /// secret deaths); days are for announcements, nominations, and executions.
@@ -20,7 +29,7 @@ pub enum Phase {
     Night,
 }
 
-/// What a resolved nomination did to the chopping block.
+/// What a resolved vote did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NominationOutcome {
@@ -32,19 +41,47 @@ pub enum NominationOutcome {
     TieBlockEmptied,
     /// Not enough votes to change anything.
     BlockUnchanged,
+    /// The nominee was a traveler and enough players supported their exile.
+    Exiled,
+    /// The nominee was a traveler and the call for exile fell short.
+    ExileFailed,
 }
 
-/// A nomination resolved today. The list clears when night begins.
+/// What an execution did to the player.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionResult {
+    #[default]
+    Died,
+    /// Executed but didn't die (Devil's Advocate, Pacifist, Fool, ...).
+    Survived,
+    /// Registers as dead but secretly lives on (a Zombuul's first death).
+    AppearsDead,
+}
+
+/// A nomination resolved today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Nomination {
     /// The nominated player.
     pub player_name: String,
+    /// Who nominated them, if recorded.
+    pub nominator: Option<String>,
     /// Final vote count (usually `voters.len()`, but the storyteller may
     /// record a different total, e.g. a Bureaucrat's triple vote).
     pub votes: u32,
     /// Everyone who voted.
     pub voters: Vec<String>,
     pub outcome: NominationOutcome,
+}
+
+/// A call to exile a traveler, resolved today.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Exile {
+    /// The traveler.
+    pub player_name: String,
+    pub supporters: Vec<String>,
+    pub votes: u32,
+    pub exiled: bool,
 }
 
 /// The player currently up for execution (the "chopping block").
@@ -57,27 +94,126 @@ pub struct ChoppingBlock {
     pub votes: Option<u32>,
 }
 
+/// [`ChoppingBlock`] as stored in the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockRecord {
+    pub player: PlayerId,
+    pub votes: Option<u32>,
+}
+
+/// [`Nomination`] as stored in the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NominationRecord {
+    pub player: PlayerId,
+    pub nominator: Option<PlayerId>,
+    pub votes: u32,
+    pub voters: Vec<PlayerId>,
+    pub outcome: NominationOutcome,
+}
+
+/// [`Exile`] as stored in the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExileRecord {
+    pub player: PlayerId,
+    pub supporters: Vec<PlayerId>,
+    pub votes: u32,
+    pub exiled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRecord {
+    pub player: PlayerId,
+    pub result: ExecutionResult,
+}
+
+/// Facts about the last day and night that lapse at dawn. Kept through the
+/// night because abilities ask about them (Undertaker, Flowergirl, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayRecord {
+    /// Whether the day has closed, by an execution or without one.
+    pub ended: bool,
+    /// Executions, in order. More than one only with a Butcher in play.
+    pub executions: Vec<ExecutionRecord>,
+    /// The day's nominations, moved here when night begins.
+    pub past_nominations: Vec<NominationRecord>,
+    /// Players who died since dawn, by day or by night.
+    pub deaths: Vec<PlayerId>,
+    /// Characters players stopped being since dawn.
+    pub former_characters: Vec<String>,
+}
+
+/// What dawn cleared, so stepping back into the night can restore it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeDawn {
+    pub day: DayRecord,
+    pub expired: Vec<(PlayerId, StatusEffect)>,
+}
+
 /// Immutable snapshot of a player's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerState {
+    pub id: PlayerId,
     pub name: String,
+    /// The character the player holds and believes they are. The Drunk and the
+    /// Lunatic are marked by reminders instead.
     pub character_name: String,
     pub alignment: String,
+    /// Whether the player registers as alive to the town.
     pub is_alive: bool,
+    /// The player registers as dead but is really alive (a Zombuul).
+    pub secretly_alive: bool,
     pub has_used_dead_vote: bool,
-    pub status_effects: Vec<String>,
+    pub status_effects: Vec<StatusEffect>,
 }
 
 impl PlayerState {
-    pub fn new(name: String, character_name: String, alignment: String) -> Self {
+    pub fn new(id: PlayerId, name: String, character_name: String, alignment: String) -> Self {
         PlayerState {
+            id,
             name,
             character_name,
             alignment,
             is_alive: true,
+            secretly_alive: false,
             has_used_dead_vote: false,
             status_effects: Vec::new(),
         }
+    }
+
+    /// Whether the player is really alive, whatever they register as.
+    pub fn is_truly_alive(&self) -> bool {
+        self.is_alive || self.secretly_alive
+    }
+
+    pub fn has_effect(&self, name: &str) -> bool {
+        self.status_effects
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The names of the player's reminders, without repeats.
+    pub fn effect_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for effect in &self.status_effects {
+            if !names.contains(&effect.name) {
+                names.push(effect.name.clone());
+            }
+        }
+        names
+    }
+
+    /// The character the storyteller runs the player as. A Drunk is still run
+    /// as the Townsfolk they believe they are; a Lunatic is not the Demon.
+    pub fn acting_character(&self) -> &str {
+        if self.has_effect(IS_THE_LUNATIC) {
+            "Lunatic"
+        } else {
+            &self.character_name
+        }
+    }
+
+    fn acts_as(&self, character_name: &str) -> bool {
+        normalize(self.acting_character()) == normalize(character_name)
     }
 }
 
@@ -87,55 +223,60 @@ pub struct GameState {
     pub game_id: Uuid,
     pub script_name: String,
     pub included_role_names: Vec<String>,
+    /// Players in seating order, clockwise.
     pub players: Vec<PlayerState>,
+    /// The ID the next player to join gets.
+    pub next_player_id: PlayerId,
     pub should_reveal_roles: bool,
     pub current_night_step: String,
     pub is_first_night: bool,
     /// Up to 3 character names recorded as the Demon's bluffs (good characters
     /// shown as "not in play"). Stored as names; resolved via [`Self::get_demon_bluffs`].
-    #[serde(default)]
     pub demon_bluffs: Vec<String>,
     /// The player currently on the chopping block, if any. Cleared automatically
     /// when that player dies or is removed, or when night begins.
-    #[serde(default)]
-    pub chopping_block: Option<ChoppingBlock>,
+    pub block: Option<BlockRecord>,
     /// Whether it is currently day or night. Kept in sync with the night-step
     /// bookmark ("Dawn" = day), and driven by `DayBegan`/`NightBegan` events.
-    #[serde(default = "default_phase")]
     pub phase: Phase,
     /// How many days have begun. 0 during setup and the first night.
-    #[serde(default)]
     pub day_number: u32,
     /// Players who died during the night and haven't been announced yet.
     /// Filled by night deaths; drained by `DeathAnnounced` (or revival/removal).
-    #[serde(default)]
-    pub deaths_to_announce: Vec<String>,
-    /// Nominations resolved today. Cleared when night begins.
-    #[serde(default)]
-    pub nominations_today: Vec<Nomination>,
+    pub unannounced: Vec<PlayerId>,
+    /// Nominations resolved today. Moved to `day.past_nominations` at night.
+    pub nominations: Vec<NominationRecord>,
+    /// Calls for exile today. Cleared when night begins.
+    pub exiles: Vec<ExileRecord>,
     /// The vote count at which nominations tied, emptying the chopping block.
     /// A tie stands for the rest of the day: later nominations must beat this
     /// count, and matching it merely re-ties. Mutually exclusive with an
     /// occupied block; cleared on day/night transitions and manual block changes.
-    #[serde(default)]
     pub tied_votes: Option<u32>,
-    /// The player executed today, if any. There is one execution per day, so
-    /// this also closes nominations; cleared on day/night transitions.
-    #[serde(default)]
-    pub executed_today: Option<String>,
-    /// Players who died since the last dawn (by day or by night), for night
-    /// steps that only matter right after a death (e.g. the Ravenkeeper).
-    #[serde(default)]
-    pub recent_deaths: Vec<String>,
+    pub day: DayRecord,
+    /// Set at dawn, dropped once night falls.
+    pub before_dawn: Option<BeforeDawn>,
     /// Which team won ("good"/"evil"), once the storyteller has ended the game
     /// via `POST /game/end`. `None` while the game is running.
-    #[serde(default)]
     pub winner: Option<String>,
     pub version: i64,
 }
 
-fn default_phase() -> Phase {
-    Phase::Night
+/// What setting the night-step bookmark does to the day cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepTransition {
+    /// "Dawn" from the night: a new day begins.
+    NewDay,
+    /// Leaving the day: a new night begins.
+    NewNight,
+    /// Leaving "Dawn" before anything happened: back into the same night.
+    BackToNight,
+    /// The phase doesn't change.
+    None,
+}
+
+pub(crate) fn normalize(s: &str) -> String {
+    s.trim().to_lowercase()
 }
 
 impl GameState {
@@ -146,19 +287,21 @@ impl GameState {
             script_name: script_name.into(),
             included_role_names: Vec::new(),
             players: Vec::new(),
+            next_player_id: 1,
             should_reveal_roles: false,
             current_night_step: "Dusk".to_string(),
             is_first_night: true,
             demon_bluffs: Vec::new(),
-            chopping_block: None,
+            block: None,
             // Games open on the first night (setup happens before day 1).
             phase: Phase::Night,
             day_number: 0,
-            deaths_to_announce: Vec::new(),
-            nominations_today: Vec::new(),
+            unannounced: Vec::new(),
+            nominations: Vec::new(),
+            exiles: Vec::new(),
             tied_votes: None,
-            executed_today: None,
-            recent_deaths: Vec::new(),
+            day: DayRecord::default(),
+            before_dawn: None,
             winner: None,
             version: 0,
         }
@@ -166,6 +309,31 @@ impl GameState {
 
     pub fn is_day(&self) -> bool {
         self.phase == Phase::Day
+    }
+
+    /// Before day 1: roles and seats are still being sorted out.
+    pub fn is_setup(&self) -> bool {
+        self.day_number == 0 && !self.is_day()
+    }
+
+    /// What bookmarking `step` would do to the day cycle.
+    pub fn step_transition(&self, step: &str) -> StepTransition {
+        match (self.is_day(), step) {
+            (true, "Dawn") => StepTransition::None,
+            (false, "Dawn") => StepTransition::NewDay,
+            (false, _) => StepTransition::None,
+            (true, "Dusk") => StepTransition::NewNight,
+            (true, _) if self.day_is_untouched() => StepTransition::BackToNight,
+            (true, _) => StepTransition::NewNight,
+        }
+    }
+
+    /// Whether nothing has been put to the town yet today.
+    fn day_is_untouched(&self) -> bool {
+        self.nominations.is_empty()
+            && self.exiles.is_empty()
+            && self.block.is_none()
+            && !self.day.ended
     }
 
     // --- Script lookup ---
@@ -185,51 +353,176 @@ impl GameState {
         self.players.iter().find(|p| p.name == name)
     }
 
-    fn normalize(s: &str) -> String {
-        s.to_lowercase().trim().to_string()
+    pub fn player_id(&self, name: &str) -> Option<PlayerId> {
+        self.get_player(name).map(|p| p.id)
     }
 
-    pub fn has_living_character_named(&self, character_name: &str) -> bool {
-        let normalized = Self::normalize(character_name);
+    pub fn player_name(&self, id: PlayerId) -> Option<&str> {
         self.players
             .iter()
-            .any(|p| Self::normalize(&p.character_name) == normalized && p.is_alive)
+            .find(|p| p.id == id)
+            .map(|p| p.name.as_str())
     }
 
-    /// Whether a player with this character died since the last dawn. Deaths
-    /// still awaiting announcement count too, so stepping back from Dawn into
-    /// the same night doesn't lose them.
-    pub fn has_recently_dead_character_named(&self, character_name: &str) -> bool {
-        let normalized = Self::normalize(character_name);
-        self.players.iter().any(|p| {
-            Self::normalize(&p.character_name) == normalized
-                && !p.is_alive
-                && (self.recent_deaths.contains(&p.name)
-                    || self.deaths_to_announce.contains(&p.name))
+    /// Current names for `ids`, skipping players who have left the game.
+    fn names(&self, ids: &[PlayerId]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| self.player_name(*id).map(str::to_string))
+            .collect()
+    }
+
+    pub fn is_traveler(&self, player: &PlayerState) -> bool {
+        self.get_script()
+            .is_some_and(|s| s.get_traveler(&player.character_name).is_some())
+    }
+
+    /// The nearest living players counter-clockwise and clockwise of a seat
+    /// (one entry if they are the same player).
+    pub fn living_neighbors(&self, id: PlayerId) -> Vec<String> {
+        let Some(seat) = self.players.iter().position(|p| p.id == id) else {
+            return Vec::new();
+        };
+        let count = self.players.len();
+        let nearest = |step: usize| {
+            (1..count)
+                .map(|i| &self.players[(seat + i * step) % count])
+                .find(|p| p.is_alive)
+                .map(|p| p.name.clone())
+        };
+        // Stepping by `count - 1` walks the circle counter-clockwise.
+        let mut neighbors: Vec<String> = nearest(count - 1).into_iter().collect();
+        neighbors.extend(nearest(1));
+        neighbors.dedup();
+        neighbors
+    }
+
+    // --- Names for the API ---
+
+    pub fn chopping_block(&self) -> Option<ChoppingBlock> {
+        let block = self.block.as_ref()?;
+        Some(ChoppingBlock {
+            player_name: self.player_name(block.player)?.to_string(),
+            votes: block.votes,
         })
+    }
+
+    pub fn deaths_to_announce(&self) -> Vec<String> {
+        self.names(&self.unannounced)
+    }
+
+    pub fn nominations_today(&self) -> Vec<Nomination> {
+        self.nominations_out(&self.nominations)
+    }
+
+    /// The nominations of the day that just ended, during the night after it.
+    pub fn last_day_nominations(&self) -> Vec<Nomination> {
+        self.nominations_out(&self.day.past_nominations)
+    }
+
+    fn nominations_out(&self, records: &[NominationRecord]) -> Vec<Nomination> {
+        records
+            .iter()
+            .filter_map(|n| {
+                Some(Nomination {
+                    player_name: self.player_name(n.player)?.to_string(),
+                    nominator: n
+                        .nominator
+                        .and_then(|id| self.player_name(id))
+                        .map(str::to_string),
+                    votes: n.votes,
+                    voters: self.names(&n.voters),
+                    outcome: n.outcome,
+                })
+            })
+            .collect()
+    }
+
+    pub fn exiles_today(&self) -> Vec<Exile> {
+        self.exiles
+            .iter()
+            .filter_map(|e| {
+                Some(Exile {
+                    player_name: self.player_name(e.player)?.to_string(),
+                    supporters: self.names(&e.supporters),
+                    votes: e.votes,
+                    exiled: e.exiled,
+                })
+            })
+            .collect()
+    }
+
+    /// The player executed today or, at night, during the day that just ended.
+    pub fn executed_today(&self) -> Option<String> {
+        self.day
+            .executions
+            .last()
+            .and_then(|e| self.player_name(e.player))
+            .map(str::to_string)
+    }
+
+    pub fn player_out(&self, player: &PlayerState) -> PlayerOut {
+        let alignment = Alignment::from_str(&player.alignment).unwrap_or(Alignment::Unknown);
+        let character = self
+            .get_script()
+            .and_then(|s| s.get_any(&player.character_name))
+            .map(Character::to_out)
+            // Invariant: a player's character is always in the script. Fall back
+            // to a minimal model rather than panicking inside a request handler.
+            .unwrap_or_else(|| CharacterOut {
+                name: player.character_name.clone(),
+                description: String::new(),
+                icon_path: format!(
+                    "{}.png",
+                    player.character_name.to_lowercase().replace(' ', "")
+                ),
+                alignment,
+                category: CharacterType::Townsfolk,
+            });
+        PlayerOut {
+            id: player.id,
+            seat: self
+                .players
+                .iter()
+                .position(|p| p.id == player.id)
+                .map_or(0, |i| i + 1),
+            name: player.name.clone(),
+            character,
+            alignment,
+            is_alive: player.is_alive,
+            secretly_alive: player.secretly_alive,
+            has_used_dead_vote: player.has_used_dead_vote,
+            living_neighbors: self.living_neighbors(player.id),
+            status_effects: player.effect_names(),
+            reminders: player
+                .status_effects
+                .iter()
+                .map(|e| ReminderOut {
+                    name: e.name.clone(),
+                    source: e
+                        .source
+                        .and_then(|id| self.player_name(id))
+                        .map(str::to_string),
+                    expires: e.expires,
+                })
+                .collect(),
+        }
     }
 
     // --- Derived vote info ---
 
+    /// Players who register as alive.
     pub fn living_player_count(&self) -> usize {
         self.players.iter().filter(|p| p.is_alive).count()
-    }
-
-    /// Living players who count toward the "two players left" ending, which
-    /// excludes travelers.
-    fn living_non_traveler_count(&self) -> usize {
-        let script = self.get_script();
-        self.players
-            .iter()
-            .filter(|p| {
-                p.is_alive && script.is_none_or(|s| s.get_traveler(&p.character_name).is_none())
-            })
-            .count()
     }
 
     /// Votes needed to execute (>= 50% of living players, rounded up).
     pub fn execution_threshold(&self) -> usize {
         self.living_player_count().div_ceil(2)
+    }
+
+    /// Support needed to exile a traveler (>= 50% of all players, dead or alive).
+    pub fn exile_threshold(&self) -> usize {
+        self.players.len().div_ceil(2)
     }
 
     pub fn get_dead_players_with_vote(&self) -> Vec<String> {
@@ -253,7 +546,39 @@ impl GameState {
     /// Whether a player has already been nominated today (each player may be
     /// nominated at most once per day).
     pub fn was_nominated_today(&self, name: &str) -> bool {
-        self.nominations_today.iter().any(|n| n.player_name == name)
+        self.player_id(name)
+            .is_some_and(|id| self.nominations.iter().any(|n| n.player == id))
+    }
+
+    /// Whether a living Butcher may still nominate after today's execution.
+    fn butcher_may_nominate(&self) -> bool {
+        self.day.executions.len() == 1
+            && self
+                .players
+                .iter()
+                .any(|p| p.is_alive && p.acts_as("Butcher"))
+    }
+
+    /// Whether nominations are over for today.
+    pub fn nominations_closed(&self) -> bool {
+        self.day.ended && !self.butcher_may_nominate()
+    }
+
+    /// Everyone who may still nominate today: living players who haven't.
+    pub fn eligible_nominators(&self) -> Vec<String> {
+        if !self.is_day() || self.nominations_closed() {
+            return Vec::new();
+        }
+        self.players
+            .iter()
+            .filter(|p| {
+                if self.day.ended {
+                    return p.is_alive && p.acts_as("Butcher");
+                }
+                p.is_alive && !self.nominations.iter().any(|n| n.nominator == Some(p.id))
+            })
+            .map(|p| p.name.clone())
+            .collect()
     }
 
     /// Votes a new nomination needs to put its nominee on the block: the base
@@ -261,14 +586,38 @@ impl GameState {
     /// current block's votes, or the count earlier nominations tied at.
     pub fn votes_to_take_block(&self) -> u32 {
         let threshold = self.execution_threshold() as u32;
-        let standing = self
-            .chopping_block
-            .as_ref()
-            .and_then(|b| b.votes)
-            .or(self.tied_votes);
-        match standing {
+        match self.standing_votes() {
             Some(votes) => threshold.max(votes + 1),
             None => threshold,
+        }
+    }
+
+    /// The count a new nomination has to beat, if any.
+    fn standing_votes(&self) -> Option<u32> {
+        self.block
+            .as_ref()
+            .and_then(|b| b.votes)
+            .or(self.tied_votes)
+    }
+
+    /// Decide what a vote count does to the chopping block.
+    ///
+    /// Meeting the execution threshold AND beating the standing count takes
+    /// the block; exactly matching it (block holder or standing tie alike)
+    /// means nobody is on the block and the tie persists; anything less changes
+    /// nothing. A block whose vote count was never recorded (set manually
+    /// without votes) is replaced by any threshold-meeting vote and can't be
+    /// tied.
+    pub fn resolve_votes(&self, votes: u32) -> NominationOutcome {
+        let standing = self.standing_votes();
+        let unknown_count_block = self.block.as_ref().is_some_and(|b| b.votes.is_none());
+        let beats_standing = unknown_count_block || standing.is_none_or(|current| votes > current);
+        if votes >= self.execution_threshold() as u32 && beats_standing {
+            NominationOutcome::OnTheBlock
+        } else if standing == Some(votes) {
+            NominationOutcome::TieBlockEmptied
+        } else {
+            NominationOutcome::BlockUnchanged
         }
     }
 
@@ -283,20 +632,48 @@ impl GameState {
             .players
             .iter()
             .filter(|p| {
-                self.get_character(&p.character_name)
-                    .is_some_and(|c| c.category == crate::character_type::CharacterType::Demon)
+                self.get_character(p.acting_character())
+                    .is_some_and(|c| c.category == CharacterType::Demon)
             })
             .collect();
         if demons.is_empty() {
             return None; // no demon in play (yet)
         }
-        if demons.iter().all(|p| !p.is_alive) {
-            Some("The demon is dead — good may have won (unless a Scarlet Woman inherits).".into())
-        } else if self.living_non_traveler_count() <= 2 {
-            Some("Only two players live and the demon stands — evil may have won.".into())
-        } else {
-            None
+        if demons.iter().all(|p| !p.is_truly_alive()) {
+            return Some(
+                "The demon is dead — good may have won (unless a Scarlet Woman inherits).".into(),
+            );
         }
+        let living_non_travelers = self
+            .players
+            .iter()
+            .filter(|p| p.is_truly_alive() && !self.is_traveler(p))
+            .count();
+        if living_non_travelers <= 2 {
+            return Some("Only two players live and the demon stands — evil may have won.".into());
+        }
+        if self.day.ended && self.day.executions.is_empty() {
+            if demons
+                .iter()
+                .any(|p| p.is_truly_alive() && p.acts_as("Vortox"))
+            {
+                return Some(
+                    "Nobody was executed with a Vortox in play — evil may have won.".into(),
+                );
+            }
+            let mayor = self
+                .players
+                .iter()
+                .any(|p| p.is_alive && p.acts_as("Mayor") && !p.has_effect(IS_THE_DRUNK));
+            if mayor && self.living_player_count() == 3 {
+                return Some(
+                    "Nobody was executed with three players alive and a living Mayor — good may \
+                     have won (unless the Mayor is drunk or poisoned)."
+                        .into(),
+                );
+            }
+        }
+        None
     }
 
     // --- Night steps ---
@@ -310,36 +687,147 @@ impl GameState {
         } else {
             &script.other_night_steps
         };
-        self.filter_active_night_steps(steps)
+        steps
+            .iter()
+            .filter(|step| self.is_step_active(step))
+            .cloned()
+            .collect()
     }
 
-    fn filter_active_night_steps(&self, steps: &[NightStep]) -> Vec<NightStep> {
-        let mut result = Vec::new();
-        for step in steps {
-            let show = step.always_show
-                || (step.show_when_dead && self.has_recently_dead_character_named(&step.name))
-                || self.has_living_character_named(&step.name);
-            if show {
-                result.push(step.clone());
-            }
-        }
-        result
+    fn is_step_active(&self, step: &NightStep) -> bool {
+        step.always_show
+            || self.players.iter().any(|p| {
+                p.acts_as(&step.name)
+                    && (p.is_truly_alive()
+                        // A dead Minion that kept its ability (Vigormortis).
+                        || p.has_effect("Has Ability")
+                        || (step.show_when_dead && self.day.deaths.contains(&p.id)))
+            })
+            || (step.show_when_changed && self.day.former_characters.contains(&step.name))
     }
 
     // --- Status effects ---
 
+    /// Every reminder the characters in play can introduce, plus those for
+    /// characters whose player doesn't know they are it.
     pub fn get_status_effects(&self) -> Vec<StatusEffectOut> {
         let Some(script) = self.get_script() else {
             return Vec::new();
         };
         let mut effects: Vec<StatusEffectOut> = Vec::new();
+        for character in &script.characters {
+            for effect in &character.global_status_effects {
+                effects.push(StatusEffectOut {
+                    name: effect.clone(),
+                    character_name: character.name.clone(),
+                });
+            }
+        }
         for player in &self.players {
-            if let Some(character) = script.get_character(&player.character_name) {
+            if let Some(character) = script.get_any(&player.character_name) {
                 effects.extend(character.get_status_effects_out());
             }
         }
         effects.sort_by(|a, b| a.character_name.cmp(&b.character_name));
         effects
+    }
+
+    fn effect_rule(&self, source: &PlayerState, effect: &str) -> EffectRule {
+        self.get_script()
+            .and_then(|s| s.get_any(&source.character_name))
+            .map(|c| c.effect_rule(effect))
+            .unwrap_or_default()
+    }
+
+    /// When a reminder from `source` runs out, per the game data.
+    pub fn default_expiry(&self, source: &str, effect: &str) -> Option<Expiry> {
+        self.get_player(source)
+            .and_then(|p| self.effect_rule(p, effect).expires)
+    }
+
+    /// Work out which player's ability a reminder comes from: the one player
+    /// whose character introduces it. Ambiguous reminders have no source.
+    pub fn infer_effect_source(&self, target: &str, effect: &str) -> Option<String> {
+        let script = self.get_script()?;
+        let candidates: Vec<&PlayerState> = self
+            .players
+            .iter()
+            .filter(|p| {
+                script
+                    .get_any(&p.character_name)
+                    .is_some_and(|c| c.status_effects.iter().any(|e| e == effect))
+            })
+            .collect();
+        // "No Ability" marks the holder's own spent ability.
+        if effect == "No Ability" {
+            return candidates
+                .iter()
+                .find(|p| p.name == target)
+                .map(|p| p.name.clone());
+        }
+        match candidates.as_slice() {
+            [only] => Some(only.name.clone()),
+            _ => None,
+        }
+    }
+
+    fn collect_effects(
+        &self,
+        ends: impl Fn(&PlayerState, &StatusEffect) -> bool,
+    ) -> Vec<ClearedEffect> {
+        self.players
+            .iter()
+            .flat_map(|p| {
+                p.status_effects
+                    .iter()
+                    .filter(|e| ends(p, e))
+                    .map(|e| ClearedEffect {
+                        player_name: p.name.clone(),
+                        effect: e.name.clone(),
+                        source: e
+                            .source
+                            .and_then(|id| self.player_name(id))
+                            .map(str::to_string),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Reminders that run out at `when`.
+    pub fn expiring_effects(&self, when: Expiry) -> Vec<ClearedEffect> {
+        self.collect_effects(|_, e| e.expires == Some(when))
+    }
+
+    /// Reminders that run out if the bookmark moves to `step`.
+    pub fn effects_expiring_at_step(&self, step: &str) -> Vec<ClearedEffect> {
+        match self.step_transition(step) {
+            StepTransition::NewDay => self.expiring_effects(Expiry::Dawn),
+            StepTransition::NewNight => self.expiring_effects(Expiry::Dusk),
+            StepTransition::BackToNight | StepTransition::None => Vec::new(),
+        }
+    }
+
+    /// Reminders that end because `player_name` lost their ability by dying.
+    pub fn effects_ended_by_death(&self, player_name: &str) -> Vec<ClearedEffect> {
+        let Some(player) = self.get_player(player_name) else {
+            return Vec::new();
+        };
+        self.collect_effects(|_, e| {
+            // Reminders without a source are matched on the character alone.
+            e.source.is_none_or(|id| id == player.id)
+                && self.effect_rule(player, &e.name).ends_with_source
+        })
+    }
+
+    /// Reminders that end because `player_name` becomes a new character: those
+    /// their old ability kept up, and their own spent-ability marker.
+    pub fn effects_ended_by_change(&self, player_name: &str) -> Vec<ClearedEffect> {
+        let mut cleared = self.effects_ended_by_death(player_name);
+        cleared.extend(self.collect_effects(|p, e| {
+            p.name == player_name && e.name == "No Ability" && e.source.is_none_or(|id| id == p.id)
+        }));
+        cleared
     }
 
     // --- Unclaimed travelers ---
@@ -363,13 +851,7 @@ impl GameState {
     // --- Included roles as Character objects ---
 
     pub fn get_included_roles(&self) -> Vec<&'static Character> {
-        let Some(script) = self.get_script() else {
-            return Vec::new();
-        };
-        self.included_role_names
-            .iter()
-            .filter_map(|name| script.get_character(name))
-            .collect()
+        self.resolve_characters(&self.included_role_names)
     }
 
     // --- Demon bluffs ---
@@ -377,97 +859,14 @@ impl GameState {
     /// The recorded demon bluffs as [`Character`] objects, resolved against the
     /// script. Names that don't resolve (e.g. unknown script) are dropped.
     pub fn get_demon_bluffs(&self) -> Vec<&'static Character> {
-        let Some(script) = self.get_script() else {
-            return Vec::new();
-        };
-        self.demon_bluffs
+        self.resolve_characters(&self.demon_bluffs)
+    }
+
+    fn resolve_characters(&self, names: &[String]) -> Vec<&'static Character> {
+        names
             .iter()
-            .filter_map(|name| script.get_character(name))
+            .filter_map(|name| self.get_character(name))
             .collect()
-    }
-
-    // --- Immutable update helper ---
-
-    /// Return a new state with one player's fields updated via the closure.
-    pub fn replace_player(
-        &self,
-        player_name: &str,
-        update: impl Fn(&mut PlayerState),
-    ) -> GameState {
-        let mut next = self.clone();
-        if let Some(p) = next.players.iter_mut().find(|p| p.name == player_name) {
-            update(p);
-        }
-        next
-    }
-}
-
-/// Persistent status effects to clear when a character dies (death cleanup).
-fn character_persistent_effects(character_name: &str) -> &'static [&'static str] {
-    match character_name {
-        "Poisoner" => &["Poisoned"],
-        "Monk" => &["Safe"],
-        "Butler" => &["Butler's Master"],
-        _ => &[],
-    }
-}
-
-/// Cascading status-effect removals when a player dies.
-pub fn compute_death_cleared_effects(
-    state: &GameState,
-    player_name: &str,
-) -> Vec<(String, String)> {
-    let Some(player) = state.get_player(player_name) else {
-        return Vec::new();
-    };
-    let effects_to_remove = character_persistent_effects(&player.character_name);
-    if effects_to_remove.is_empty() {
-        return Vec::new();
-    }
-    let mut cleared = Vec::new();
-    for p in &state.players {
-        for effect in effects_to_remove {
-            if p.status_effects.iter().any(|e| e == effect) {
-                cleared.push((p.name.clone(), effect.to_string()));
-            }
-        }
-    }
-    cleared
-}
-
-/// Convert a [`PlayerState`] to the API response model.
-pub fn player_state_to_out(player: &PlayerState, script: &Script) -> PlayerOut {
-    // Search both characters and travelers.
-    let character = script.get_character(&player.character_name).or_else(|| {
-        script
-            .travelers
-            .iter()
-            .find(|t| t.name == player.character_name)
-    });
-
-    let character_out = match character {
-        Some(c) => c.to_out(),
-        // Invariant: a player's character is always in the script. Fall back to
-        // a minimal model rather than panicking inside a request handler.
-        None => CharacterOut {
-            name: player.character_name.clone(),
-            description: String::new(),
-            icon_path: format!(
-                "{}.png",
-                player.character_name.to_lowercase().replace(' ', "")
-            ),
-            alignment: Alignment::from_str(&player.alignment).unwrap_or(Alignment::Unknown),
-            category: crate::character_type::CharacterType::Townsfolk,
-        },
-    };
-
-    PlayerOut {
-        name: player.name.clone(),
-        character: character_out,
-        alignment: Alignment::from_str(&player.alignment).unwrap_or(Alignment::Unknown),
-        is_alive: player.is_alive,
-        has_used_dead_vote: player.has_used_dead_vote,
-        status_effects: player.status_effects.clone(),
     }
 }
 

@@ -35,6 +35,9 @@ export interface ActiveEffect {
 /** A nomination vote being tallied live (hands going around the circle). */
 export interface VoteInProgress {
   player_name: string;
+  nominator?: string | null;
+  /** The nominee is a traveler: a call for exile, not an execution vote. */
+  is_exile?: boolean;
   voters: string[];
 }
 
@@ -43,6 +46,7 @@ export interface GameState {
   players: PlayerOut[];
   living_player_count: number;
   execution_threshold: number;
+  exile_threshold?: number;
   dead_players_with_vote: string[];
   current_night_step: string;
   is_first_night: boolean;

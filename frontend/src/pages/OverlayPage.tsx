@@ -27,6 +27,7 @@ export function OverlayPage() {
           <VoteTallyDisplay
             vote={gameState.vote_in_progress}
             executionThreshold={gameState.execution_threshold}
+            exileThreshold={gameState.exile_threshold}
             block={gameState.chopping_block}
             tiedVotes={gameState.tied_votes}
             votesToTakeBlock={gameState.votes_to_take_block}

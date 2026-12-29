@@ -197,6 +197,11 @@
         <div class="row">
           <button id="beginDayBtn">☀️ Begin day</button>
           <button id="endDayBtn" title="Executes whoever is on the chopping block">🪓 End day</button>
+          <select id="endDayResult" title="What the execution does">
+            <option value="died">dies</option>
+            <option value="survived">survives</option>
+            <option value="appears_dead">appears dead</option>
+          </select>
           <button id="beginNightBtn">🌙 Begin night</button>
         </div>
         <div class="row">
@@ -204,6 +209,7 @@
         </div>
         <div class="row">
           <input id="nomineeName" class="field" placeholder="Nominee" />
+          <input id="nominatorName" placeholder="Nominated by (optional)" />
           <button id="startVoteBtn">Start vote</button>
         </div>
         <div class="row" id="voteRow" hidden>
@@ -396,18 +402,48 @@
           const card = el("div", { className: "pcard" + (dead ? " dead" : "") });
           const name = el("div", { className: "pname" });
           name.append(el("span", { className: "nm " + alignClass(p.alignment), textContent: p.name }));
-          if (dead) name.append(el("span", { className: "tag skull", textContent: "☠" }));
+          if (dead) name.append(el("span", { className: "tag skull", textContent: p.secretly_alive ? "☠ (secretly alive)" : "☠" }));
           if (onBlock) name.append(el("span", { className: "tag block", textContent: "🪓 on block" }));
           if (p.has_used_dead_vote) name.append(el("span", { className: "tag", textContent: "voted" }));
           else if (dead) name.append(el("span", { className: "tag vote", textContent: "has vote" }));
           card.append(name);
           card.append(el("div", { className: "prole", textContent: `${p.character?.name ?? "?"} · ${p.alignment}` }));
-          for (const eff of p.status_effects || [])
-            card.append(el("span", { className: "chip", textContent: eff }));
+          for (const rem of p.reminders || []) {
+            const notes = [rem.source && `from ${rem.source}`, rem.expires && `until ${rem.expires}`].filter(Boolean);
+            const chip = el("span", { className: "chip", textContent: rem.name + (notes.length ? ` (${notes.join(", ")})` : "") });
+            chip.title = "Click to remove";
+            chip.style.cursor = "pointer";
+            chip.onclick = () => act(`Removed ${rem.name}`, () =>
+              api("POST", "/players/remove_status_effect", { name: p.name, status_effect: rem.name, source: rem.source }));
+            card.append(chip);
+          }
           const actions = el("div", { className: "pactions" });
           const kill = el("button", { textContent: dead ? "Revive" : "Kill", className: dead ? "" : "danger" });
           kill.onclick = () => act(`${dead ? "Revived" : "Killed"} ${p.name}`,
             () => api("POST", "/players/set_alive", { name: p.name, is_alive: dead }));
+          const seats = state.players.map((x) => x.name);
+          const seat = seats.indexOf(p.name);
+          const move = (delta) => {
+            const names = seats.filter((n) => n !== p.name);
+            names.splice((seat + delta + seats.length) % seats.length, 0, p.name);
+            return act(`Moved ${p.name}`, () => api("POST", "/players/reorder", { names }));
+          };
+          const left = el("button", { textContent: "◀", title: "Move one seat counter-clockwise" });
+          left.onclick = () => move(-1);
+          const right = el("button", { textContent: "▶", title: "Move one seat clockwise" });
+          right.onclick = () => move(1);
+          const become = el("button", { textContent: "Become…" });
+          become.onclick = () => {
+            const character = prompt(`${p.name} becomes which character?`);
+            if (character) act(`${p.name} → ${character}`, () => api("POST", "/players/set_character", { name: p.name, character }));
+          };
+          const remind = el("button", { textContent: "Remind…" });
+          remind.onclick = () => {
+            const known = [...new Set((state.status_effects || []).map((e) => e.name))].join(", ");
+            const effect = prompt(`Reminder for ${p.name}?\n${known}`);
+            if (effect) act(`${p.name}: ${effect}`, () => api("POST", "/players/add_status_effect", { name: p.name, status_effect: effect }));
+          };
+          actions.append(left, right, become, remind);
           const rm = el("button", { textContent: "✕", title: "Remove", className: "danger" });
           rm.onclick = () => act(`Removed ${p.name}`, () => api("POST", "/players/remove", { name: p.name }));
           actions.append(kill, rm);
@@ -517,7 +553,7 @@
       };
       // ---------- Day cycle ----------
       $("beginDayBtn").onclick = () => act("Begin day", () => api("POST", "/game/day/begin"));
-      $("endDayBtn").onclick = () => act("End day", () => api("POST", "/game/day/end"));
+      $("endDayBtn").onclick = () => act("End day", () => api("POST", `/game/day/end?result=${$("endDayResult").value}`));
       $("beginNightBtn").onclick = () => act("Begin night", () => api("POST", "/game/night/begin"));
       $("announceBtn").onclick = () => {
         const next = (state?.deaths_to_announce || [])[0];
@@ -527,7 +563,7 @@
       $("startVoteBtn").onclick = () => {
         const name = $("nomineeName").value.trim();
         if (!name) return toast("Enter a nominee", "err");
-        act(`Vote on ${name}`, () => api("POST", "/game/vote/start", { player_name: name }));
+        act(`Vote on ${name}`, () => api("POST", "/game/vote/start", { player_name: name, nominator: $("nominatorName").value.trim() || null }));
       };
       $("voteConfirmBtn").onclick = () => act("Confirm vote", () => api("POST", "/game/vote/confirm", {}));
       $("voteCancelBtn").onclick = () => act("Cancel vote", () => api("POST", "/game/vote/cancel"));
