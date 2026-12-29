@@ -98,7 +98,14 @@
           "icon_path": "ravenkeeper.png",
           "alignment": "good",
           "category": "townsfolk",
-          "status_effects": []
+          "status_effects": [
+            "Ravenkeeper's Target"
+          ],
+          "effect_rules": {
+            "Ravenkeeper's Target": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Virgin",

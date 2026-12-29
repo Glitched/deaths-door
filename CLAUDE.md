@@ -54,7 +54,7 @@ make build       # build frontend into backend/static/app/
 
 ## Architecture Overview
 
-This is a **Blood on the Clocktower game management system** with a real-time overlay projected on the wall during in-person games. The backend is an axum application using **event sourcing** for game state; the web frontend is a React overlay. An iOS app is the primary storyteller interface.
+This is a **Blood on the Clocktower game management system** with a real-time overlay projected on the wall during in-person games. The backend is an axum application using **event sourcing** for game state; the web frontend is a React overlay. An iOS app is the primary storyteller interface; it lives in a separate repo, [yashsahota/DeathsDoor](https://github.com/yashsahota/DeathsDoor), normally cloned next to this one as `../DeathsDoor`. It decodes `/game/state` strictly, so keep API changes additive, and record them in its `apichanges.md`.
 
 ### Core Components
 
@@ -80,7 +80,7 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 
 **Event Store** (`event_store.rs`): `rusqlite`-backed persistence. Single `events` table with `game_id`, `sequence`, `event_type`, and JSON `payload`. Supports `get_events()`, `delete_after_sequence()` (rewind), and `fork_game()`.
 
-**Character/Script System**: Character, traveler, and night-step definitions are embedded from `data/botc_data.json` (`include_str!`) and parsed into `Script`/`Character` structs. `scripts.rs` is the registry (`get_script_by_name`); all three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising) have their character pools, travelers, and night orders wired up. Icons only exist for the Trouble Brewing characters.
+**Character/Script System**: Character, traveler, and night-step definitions are embedded from `data/botc_data.json` (`include_str!`) and parsed into `Script`/`Character` structs. `scripts.rs` is the registry (`get_script_by_name`); all three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising) have their character pools, travelers, and night orders wired up. Every character and traveler has an icon in `static/icons`, named after it (`get_icon_path`); a test checks none are missing.
 
 **Real-time Updates**: `GET /game/stream` provides Server-Sent Events (SSE) via a `tokio::sync::broadcast` channel. REST endpoints remain available for polling (used by the iOS app).
 

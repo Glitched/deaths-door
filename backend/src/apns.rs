@@ -202,6 +202,9 @@ impl ApnsInner {
                 "content-state": {
                     "running": update.is_running,
                     "endTime": end_time,
+                    // Shown while paused, when counting down to `endTime`
+                    // would keep losing time.
+                    "remainingSeconds": update.seconds.max(0),
                     "playersAlive": update.players_alive,
                     "totalPlayers": update.total_players,
                 },

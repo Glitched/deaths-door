@@ -69,6 +69,10 @@ mod tests {
                     "{name}: {} has empty description",
                     c.name
                 );
+                let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("static/icons")
+                    .join(c.get_icon_path());
+                assert!(icon.is_file(), "{name}: {} has no icon", c.name);
                 for effect in c
                     .effect_rules
                     .iter()
