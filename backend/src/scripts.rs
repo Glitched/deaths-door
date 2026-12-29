@@ -69,7 +69,11 @@ mod tests {
                     "{name}: {} has empty description",
                     c.name
                 );
-                for effect in c.effect_rules.keys() {
+                for effect in c
+                    .effect_rules
+                    .iter()
+                    .flat_map(|(name, rule)| std::iter::once(name).chain(rule.becomes.iter()))
+                {
                     assert!(
                         c.status_effects.contains(effect),
                         "{name}: {} has a rule for unknown effect {effect}",

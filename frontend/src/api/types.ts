@@ -46,6 +46,8 @@ export interface GameState {
   players: PlayerOut[];
   living_player_count: number;
   execution_threshold: number;
+  /** False with a Voudon in play, when a single vote is enough. */
+  majority_required?: boolean;
   exile_threshold?: number;
   dead_players_with_vote: string[];
   current_night_step: string;
@@ -97,5 +99,11 @@ export function hideUnannouncedDeaths(state: GameState): {
     secret.has(p.name) ? { ...p, is_alive: true } : p,
   );
   const living = players.filter((p) => p.is_alive).length;
-  return { players, executionThreshold: Math.ceil(living / 2) };
+  return {
+    players,
+    executionThreshold:
+      state.majority_required === false
+        ? state.execution_threshold
+        : Math.ceil(living / 2),
+  };
 }

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::alignment::Alignment;
 use crate::character::{Character, CharacterOut};
 use crate::character_type::CharacterType;
-use crate::events::ClearedEffect;
+use crate::events::{ClearedEffect, NextEffect};
 use crate::night_step::NightStep;
 use crate::player::PlayerOut;
 use crate::script::Script;
@@ -59,6 +59,16 @@ pub enum ExecutionResult {
     AppearsDead,
 }
 
+/// The Judge's once-per-game ruling on another player's nomination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeRuling {
+    /// The nominee goes on the block whatever the vote, and stays there.
+    Pass,
+    /// The nominee doesn't go on the block, whatever the vote.
+    Fail,
+}
+
 /// A nomination resolved today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Nomination {
@@ -99,6 +109,8 @@ pub struct ChoppingBlock {
 pub struct BlockRecord {
     pub player: PlayerId,
     pub votes: Option<u32>,
+    /// The Judge forced this execution, so no later vote can displace it.
+    pub forced: bool,
 }
 
 /// [`Nomination`] as stored in the state.
@@ -210,6 +222,15 @@ impl PlayerState {
         } else {
             &self.character_name
         }
+    }
+
+    /// Whether the player has no ability right now: spent, drunk, or poisoned.
+    /// The Barista's "Sober & Healthy" overrides the last two.
+    fn is_impaired(&self) -> bool {
+        let has = |test: fn(&str) -> bool| self.status_effects.iter().any(|e| test(&e.name));
+        has(|e| e == "No Ability")
+            || (has(|e| e == "Poisoned" || e.starts_with("Drunk"))
+                && !has(|e| e == "Sober & Healthy"))
     }
 
     fn acts_as(&self, character_name: &str) -> bool {
@@ -515,8 +536,60 @@ impl GameState {
         self.players.iter().filter(|p| p.is_alive).count()
     }
 
-    /// Votes needed to execute (>= 50% of living players, rounded up).
+    /// The living player using this public ability (a traveler's voting rule),
+    /// unless they are drunk, poisoned, or have spent it.
+    fn active(&self, character_name: &str) -> Option<&PlayerState> {
+        self.players
+            .iter()
+            .find(|p| p.is_alive && p.acts_as(character_name) && !p.is_impaired())
+    }
+
+    /// Whether a Voudon is in play: only they and the dead vote, dead votes
+    /// aren't spent, and no majority is needed.
+    pub fn voudon_votes(&self) -> bool {
+        self.active("Voudon").is_some()
+    }
+
+    /// Whether a Bishop is in play: only the Storyteller nominates.
+    pub fn storyteller_nominates(&self) -> bool {
+        self.active("Bishop").is_some()
+    }
+
+    /// The Judge, while they can still force a result.
+    pub fn available_judge(&self) -> Option<&PlayerState> {
+        self.active("Judge")
+    }
+
+    /// Something the storyteller still has to do before nominations close.
+    pub fn storyteller_note(&self) -> Option<String> {
+        let bishop = self.active("Bishop")?;
+        if !self.is_day() || self.day.ended {
+            return None;
+        }
+        let opposing = match bishop.alignment.as_str() {
+            "good" => "evil",
+            "evil" => "good",
+            _ => return Some("Set the Bishop's alignment to track who must be nominated.".into()),
+        };
+        let nominated = self.nominations.iter().any(|n| {
+            self.players
+                .iter()
+                .any(|p| p.id == n.player && p.alignment == opposing)
+        });
+        (!nominated).then(|| {
+            format!(
+                "The Bishop is {opposing_of}, so nominate at least one {opposing} player today.",
+                opposing_of = bishop.alignment
+            )
+        })
+    }
+
+    /// Votes needed to execute: >= 50% of living players, rounded up, or a
+    /// single vote with a Voudon in play.
     pub fn execution_threshold(&self) -> usize {
+        if self.voudon_votes() {
+            return 1;
+        }
         self.living_player_count().div_ceil(2)
     }
 
@@ -534,11 +607,16 @@ impl GameState {
     }
 
     /// Everyone currently allowed to vote: living players, plus dead players
-    /// who still hold their one dead vote.
+    /// who still hold their one dead vote. With a Voudon in play, the Voudon
+    /// and all the dead.
     pub fn eligible_voters(&self) -> Vec<String> {
+        let voudon = self.active("Voudon").map(|p| p.id);
         self.players
             .iter()
-            .filter(|p| p.is_alive || !p.has_used_dead_vote)
+            .filter(|p| match voudon {
+                Some(id) => !p.is_alive || p.id == id,
+                None => p.is_alive || !p.has_used_dead_vote,
+            })
             .map(|p| p.name.clone())
             .collect()
     }
@@ -552,21 +630,22 @@ impl GameState {
 
     /// Whether a living Butcher may still nominate after today's execution.
     fn butcher_may_nominate(&self) -> bool {
-        self.day.executions.len() == 1
-            && self
-                .players
-                .iter()
-                .any(|p| p.is_alive && p.acts_as("Butcher"))
+        self.day.executions.len() == 1 && self.active("Butcher").is_some()
+    }
+
+    /// Whether the Judge forced the execution of whoever is on the block.
+    pub fn execution_forced(&self) -> bool {
+        self.block.as_ref().is_some_and(|b| b.forced)
     }
 
     /// Whether nominations are over for today.
     pub fn nominations_closed(&self) -> bool {
-        self.day.ended && !self.butcher_may_nominate()
+        self.execution_forced() || (self.day.ended && !self.butcher_may_nominate())
     }
 
     /// Everyone who may still nominate today: living players who haven't.
     pub fn eligible_nominators(&self) -> Vec<String> {
-        if !self.is_day() || self.nominations_closed() {
+        if !self.is_day() || self.nominations_closed() || self.storyteller_nominates() {
             return Vec::new();
         }
         self.players
@@ -782,6 +861,7 @@ impl GameState {
                     .iter()
                     .filter(|e| ends(p, e))
                     .map(|e| ClearedEffect {
+                        becomes: None,
                         player_name: p.name.clone(),
                         effect: e.name.clone(),
                         source: e
@@ -794,9 +874,24 @@ impl GameState {
             .collect()
     }
 
-    /// Reminders that run out at `when`.
+    /// Reminders that run out at `when`, and what takes the place of those that
+    /// last longer. One given a different expiry by hand simply ends.
     pub fn expiring_effects(&self, when: Expiry) -> Vec<ClearedEffect> {
-        self.collect_effects(|_, e| e.expires == Some(when))
+        let mut expiring = self.collect_effects(|_, e| e.expires == Some(when));
+        for c in &mut expiring {
+            let Some(source) = c.source.as_ref().and_then(|s| self.get_player(s)) else {
+                continue;
+            };
+            let rule = self.effect_rule(source, &c.effect);
+            c.becomes = rule
+                .becomes
+                .filter(|_| rule.expires == Some(when))
+                .map(|effect| NextEffect {
+                    expires: self.effect_rule(source, &effect).expires,
+                    effect,
+                });
+        }
+        expiring
     }
 
     /// Reminders that run out if the bookmark moves to `step`.

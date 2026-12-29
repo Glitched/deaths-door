@@ -31,10 +31,14 @@ pub enum Expiry {
 }
 
 /// How a character's reminder behaves, from the game data.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct EffectRule {
     #[serde(default)]
     pub expires: Option<Expiry>,
+    /// The reminder that takes its place when it expires, for effects lasting
+    /// several days ("Drunk 1" becomes "Drunk 2").
+    #[serde(default)]
+    pub becomes: Option<String>,
     /// Whether the reminder ends when its source dies or changes character.
     #[serde(default)]
     pub ends_with_source: bool,

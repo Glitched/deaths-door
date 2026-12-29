@@ -1,7 +1,6 @@
 # TODO
 
-- iOS app: adopt `set_character`, `reorder`, `nominator`, `day/end?result=`, and `reminders`, and confirm it calls `announce_death` (unannounced deaths stay hidden on the overlay until nominations begin).
+- iOS app: adopt `set_character`, `reorder`, `nominator`, `judge`, `day/end?result=`, and `reminders`, and confirm it calls `announce_death` (unannounced deaths stay hidden on the overlay until nominations begin).
 - Icons for travelers and for the Sects & Violets and Bad Moon Rising characters.
-- Check the Harlot, Matron, Judge, Bishop, and Voudon ability text against the almanac.
-- Voudon, Bishop, and Judge change the voting rules; use `POST /game/chopping_block` to record the result by hand.
-- Multi-day reminders (Courtier's three nights, Minstrel's "until dusk tomorrow") don't expire on their own.
+- Some Trouble Brewing ability text differs from the published tokens, most notably the Butler ("You cannot be drunk or poisoned") and the Baron ("You have no ability").
+- Thief and Bureaucrat votes aren't weighted automatically; pass the counted total as `votes`.

@@ -7,7 +7,7 @@ use crate::error::GameError;
 use crate::events::{ClearedEffect, EventPayload, GameEvent};
 use crate::game_state::{
     normalize, BeforeDawn, BlockRecord, ExecutionRecord, ExecutionResult, ExileRecord, GameState,
-    NominationOutcome, NominationRecord, Phase, PlayerState, StepTransition,
+    JudgeRuling, NominationOutcome, NominationRecord, Phase, PlayerState, StepTransition,
 };
 use crate::status_effect::{PlayerId, StatusEffect, IS_THE_LUNATIC};
 
@@ -238,6 +238,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             next.block = state.player_id(player_name).map(|player| BlockRecord {
                 player,
                 votes: *votes,
+                forced: false,
             });
             // Manual override: the storyteller's block replaces any standing tie.
             next.tied_votes = None;
@@ -270,15 +271,28 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             votes,
             nominator,
             outcome,
+            judge,
         } => {
             // Older logs don't carry the outcome; work it out.
             let outcome = outcome.unwrap_or_else(|| state.resolve_votes(*votes));
-            // Dead voters spend their one dead vote.
-            for voter in voters {
-                next.update_player(voter, |p| {
-                    if !p.is_alive {
-                        p.has_used_dead_vote = true;
-                    }
+            // Dead voters spend their one dead vote, unless a Voudon lets them
+            // vote without it.
+            if !state.voudon_votes() {
+                for voter in voters {
+                    next.update_player(voter, |p| {
+                        if !p.is_alive {
+                            p.has_used_dead_vote = true;
+                        }
+                    });
+                }
+            }
+            if let (Some(_), Some(judge)) = (judge, state.available_judge()) {
+                next.update_player(&judge.name, |p| {
+                    p.status_effects.push(StatusEffect {
+                        name: "No Ability".to_string(),
+                        source: Some(judge.id),
+                        expires: None,
+                    });
                 });
             }
             if let Some(player) = state.player_id(player_name) {
@@ -287,6 +301,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                         next.block = Some(BlockRecord {
                             player,
                             votes: Some(*votes),
+                            forced: *judge == Some(JudgeRuling::Pass),
                         });
                         next.tied_votes = None;
                     }
@@ -439,14 +454,24 @@ impl GameState {
         for c in cleared {
             let source = c.source.as_ref().and_then(|s| self.player_id(s));
             self.update_player(&c.player_name, |p| {
-                let id = p.id;
-                p.status_effects.retain(|e| {
-                    let ends = e.name == c.effect && e.source == source;
-                    if ends {
-                        removed.push((id, e.clone()));
-                    }
-                    !ends
-                });
+                let Some(idx) = p
+                    .status_effects
+                    .iter()
+                    .position(|e| e.name == c.effect && e.source == source)
+                else {
+                    return;
+                };
+                removed.push((p.id, p.status_effects.remove(idx)));
+                if let Some(next) = &c.becomes {
+                    p.status_effects.insert(
+                        idx,
+                        StatusEffect {
+                            name: next.effect.clone(),
+                            source,
+                            expires: next.expires,
+                        },
+                    );
+                }
             });
         }
         removed

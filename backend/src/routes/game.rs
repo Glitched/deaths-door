@@ -86,6 +86,9 @@ pub struct GameStateBase {
     pub living_player_count: usize,
     /// Votes needed to execute (>= 50% of living players).
     pub execution_threshold: usize,
+    /// False with a Voudon in play: `execution_threshold` is then one vote
+    /// instead of half the living players.
+    pub majority_required: bool,
     pub dead_players_with_vote: Vec<String>,
     /// Whether it is day or night — the app's day/night mode switch. Driven by
     /// `POST /game/day/begin` / `POST /game/night/begin` (and kept coherent
@@ -118,7 +121,8 @@ pub struct GameStateBase {
     /// Whether nominations are over for today (someone was executed, or the day
     /// was ended without an execution).
     pub nominations_closed: bool,
-    /// Living players who haven't nominated yet today.
+    /// Living players who haven't nominated yet today. Empty with a Bishop in
+    /// play, when only the Storyteller nominates.
     pub eligible_nominators: Vec<String>,
     /// The nominations of the day that just ended, during the night after it.
     pub last_day_nominations: Vec<Nomination>,
@@ -126,6 +130,11 @@ pub struct GameStateBase {
     pub exiles_today: Vec<Exile>,
     /// Support needed to exile a traveler (>= 50% of all players).
     pub exile_threshold: usize,
+    /// Whether a Judge in play can still force a vote's result.
+    pub judge_available: bool,
+    /// Something the storyteller still has to do today (e.g. the Bishop's
+    /// required nomination).
+    pub storyteller_note: Option<String>,
     /// Which team won, once the storyteller ended the game via `POST /game/end`.
     pub winner: Option<Alignment>,
     /// A heads-up that the game may be over (demon dead, or two players left
@@ -151,6 +160,7 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
         night_steps: state.get_night_steps(),
         living_player_count: state.living_player_count(),
         execution_threshold: state.execution_threshold(),
+        majority_required: !state.voudon_votes(),
         dead_players_with_vote: state.get_dead_players_with_vote(),
         phase: state.phase,
         day_number: state.day_number,
@@ -166,6 +176,8 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
         last_day_nominations: state.last_day_nominations(),
         exiles_today: state.exiles_today(),
         exile_threshold: state.exile_threshold(),
+        judge_available: state.available_judge().is_some(),
+        storyteller_note: state.storyteller_note(),
         winner: state
             .winner
             .as_deref()
@@ -532,7 +544,8 @@ async fn set_chopping_block(
                     req.player_name
                 )));
             }
-            if game.is_day() && game.nominations_closed() {
+            // Setting the block by hand may override a Judge's ruling.
+            if game.is_day() && game.nominations_closed() && !game.execution_forced() {
                 return Err(AppError::bad_request(match game.executed_today() {
                     Some(name) => format!("{name} was already executed today"),
                     None => "The day has already ended".to_string(),
@@ -665,7 +678,7 @@ async fn get_game_journal(
                 cleared_effects, ..
             } => {
                 for c in cleared_effects {
-                    journal.push_str(&format!("- {} lost {}\n", c.player_name, c.effect));
+                    journal.push_str(&format!("- {}\n", c.describe()));
                 }
             }
             EventPayload::PlayersReordered { .. }

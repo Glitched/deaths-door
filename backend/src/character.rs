@@ -51,7 +51,7 @@ impl Character {
 
     /// How this character's reminder `effect` ends.
     pub fn effect_rule(&self, effect: &str) -> EffectRule {
-        self.effect_rules.get(effect).copied().unwrap_or_default()
+        self.effect_rules.get(effect).cloned().unwrap_or_default()
     }
 
     /// Whether this character is dealt to players. The Drunk and the Lunatic

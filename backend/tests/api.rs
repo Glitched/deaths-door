@@ -2348,3 +2348,215 @@ async fn simultaneous_nominations_record_once() {
     }
     assert_eq!(accepted, 1);
 }
+
+/// Bad Moon Rising with one traveler, on day 1.
+async fn traveler_game(app: &axum::Router, traveler: &str) {
+    script_game(
+        app,
+        "bad_moon_rising",
+        &[
+            ("Zed", "Zombuul"),
+            ("Fay", "Fool"),
+            ("Sal", "Sailor"),
+            ("Tia", "Tinker"),
+            ("Cy", "Courtier"),
+        ],
+    )
+    .await;
+    post_ok(
+        app,
+        "/players/add_traveler",
+        json!({ "name": "Trev", "traveler": traveler }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_voudon_hands_the_vote_to_the_dead() {
+    let app = test_app();
+    traveler_game(&app, "Voudon").await;
+    kill(&app, "Tia").await;
+    post_ok(
+        &app,
+        "/players/set_has_used_dead_vote",
+        json!({ "name": "Tia", "has_used_dead_vote": true }),
+    )
+    .await;
+    kill(&app, "Sal").await;
+    let state = post_ok(&app, "/game/day/begin", json!({})).await;
+    assert_eq!(state["eligible_voters"], json!(["Sal", "Tia", "Trev"]));
+    assert_eq!(state["execution_threshold"], 1);
+    assert_eq!(state["majority_required"], false);
+
+    let (status, _) = post(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Zed", "voters": ["Fay"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = post_ok(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Zed", "voters": ["Sal"] }),
+    )
+    .await;
+    assert_eq!(body["outcome"], "on_the_block");
+    assert_eq!(
+        find_player(&body["players"], "Sal")["has_used_dead_vote"],
+        false
+    );
+
+    // Taking the ability away brings the usual rules back.
+    let poison = json!({ "name": "Trev", "status_effect": "Poisoned" });
+    post_ok(&app, "/players/add_status_effect", poison).await;
+    let state = get_ok(&app, "/game/state").await;
+    assert_eq!(state["execution_threshold"], 2);
+    assert_eq!(state["majority_required"], true);
+    assert_eq!(
+        state["eligible_voters"],
+        json!(["Zed", "Fay", "Sal", "Cy", "Trev"])
+    );
+    let sober = json!({ "name": "Trev", "status_effect": "Sober & Healthy" });
+    post_ok(&app, "/players/add_status_effect", sober).await;
+    let state = get_ok(&app, "/game/state").await;
+    assert_eq!(state["execution_threshold"], 1);
+}
+
+#[tokio::test]
+async fn a_bishop_leaves_nominating_to_the_storyteller() {
+    let app = test_app();
+    traveler_game(&app, "Bishop").await;
+    post_ok(
+        &app,
+        "/players/set_alignment",
+        json!({ "name": "Trev", "alignment": "good" }),
+    )
+    .await;
+    let state = post_ok(&app, "/game/day/begin", json!({})).await;
+    assert_eq!(state["eligible_nominators"], json!([]));
+    assert!(state["storyteller_note"].as_str().unwrap().contains("evil"));
+
+    let (status, _) = post(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Fay", "nominator": "Sal", "voters": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A good nominee doesn't meet the requirement; an evil one does.
+    for (nominee, still_needed) in [("Fay", true), ("Zed", false)] {
+        let body = post_ok(
+            &app,
+            "/game/nominations",
+            json!({ "player_name": nominee, "voters": [] }),
+        )
+        .await;
+        assert_eq!(body["storyteller_note"].is_string(), still_needed);
+    }
+    // Anyone may still call for the Bishop's own exile.
+    post_ok(
+        &app,
+        "/game/vote/start",
+        json!({ "player_name": "Trev", "nominator": "Sal" }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_judge_can_force_a_result_once() {
+    let app = test_app();
+    traveler_game(&app, "Judge").await;
+    let state = post_ok(&app, "/game/day/begin", json!({})).await;
+    assert_eq!(state["judge_available"], true);
+
+    let own = json!({ "player_name": "Fay", "nominator": "Trev", "voters": [], "judge": "pass" });
+    let (status, _) = post(&app, "/game/nominations", own).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Too few votes, but the Judge pushes it through via the live tally.
+    post_ok(
+        &app,
+        "/game/vote/start",
+        json!({ "player_name": "Fay", "nominator": "Sal" }),
+    )
+    .await;
+    let version = get_ok(&app, "/game/history").await["version"].clone();
+    let body = post_ok(&app, "/game/vote/confirm", json!({ "judge": "pass" })).await;
+    assert_eq!(body["outcome"], "on_the_block");
+    assert_eq!(body["judge_available"], false);
+    assert_eq!(body["nominations_closed"], true);
+    let next = json!({ "player_name": "Sal", "voters": ["Fay", "Tia", "Cy", "Zed"] });
+    let (status, detail) = post(&app, "/game/nominations", next.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(detail["detail"].as_str().unwrap().contains("Judge"));
+    // The storyteller can still overrule it by hand.
+    let by_hand = json!({ "player_name": "Tia", "votes": 3 });
+    let state = post_ok(&app, "/game/chopping_block", by_hand).await;
+    assert_eq!(state["nominations_closed"], false);
+    let by_hand = json!({ "player_name": "Fay", "votes": 0 });
+    post_ok(&app, "/game/chopping_block", by_hand).await;
+    let body = post_ok(&app, "/game/day/end", json!({})).await;
+    assert_eq!(body["executed"], "Fay");
+
+    // Take it back: forcing a fail instead leaves the day open.
+    post_ok(&app, "/game/rewind", json!({ "to_version": version })).await;
+    let body = post_ok(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Fay", "voters": ["Sal", "Tia", "Cy"], "judge": "fail" }),
+    )
+    .await;
+    assert_eq!(body["outcome"], "block_unchanged");
+    assert_eq!(body["chopping_block"], json!(null));
+    let body = post_ok(&app, "/game/nominations", next).await;
+    assert_eq!(body["outcome"], "on_the_block");
+    let (status, _) = post(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Tia", "voters": [], "judge": "fail" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the ability is spent");
+}
+
+#[tokio::test]
+async fn reminders_can_last_several_days() {
+    let app = test_app();
+    traveler_game(&app, "Matron").await;
+    post_ok(&app, "/characters/add", json!({ "name": "Minstrel" })).await;
+    post_ok(&app, "/players/add", json!({ "name": "Min" })).await;
+    // The Courtier picks on the first night; the Minstrel triggers on day 1.
+    let drunk = json!({ "name": "Fay", "status_effect": "Drunk 1" });
+    post_ok(&app, "/players/add_status_effect", drunk).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    let everyone = json!({ "name": "Min", "status_effect": "Everyone Is Drunk" });
+    post_ok(&app, "/players/add_status_effect", everyone).await;
+
+    for (fay, min) in [
+        (json!(["Drunk 2"]), json!(["Everyone Is Drunk Until Dusk"])),
+        (json!(["Drunk 3"]), json!([])),
+        (json!([]), json!([])),
+    ] {
+        let state = post_ok(&app, "/game/night/begin", json!({})).await;
+        assert_eq!(find_player(&state["players"], "Fay")["status_effects"], fay);
+        assert_eq!(find_player(&state["players"], "Min")["status_effects"], min);
+        post_ok(&app, "/game/day/begin", json!({})).await;
+    }
+    // An expiry chosen by hand ends the reminder instead of moving it on.
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    let short = json!({ "name": "Fay", "status_effect": "Drunk 1", "expires": "dawn" });
+    post_ok(&app, "/players/add_status_effect", short).await;
+    let state = post_ok(&app, "/game/day/begin", json!({})).await;
+    assert_eq!(
+        find_player(&state["players"], "Fay")["status_effects"],
+        json!([])
+    );
+
+    let (_, journal) = get_text(&app, "/game/journal").await;
+    assert!(
+        journal.contains("- Fay: Drunk 1 became Drunk 2"),
+        "{journal}"
+    );
+    assert!(journal.contains("- Fay lost Drunk 3"), "{journal}");
+}

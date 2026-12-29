@@ -215,6 +215,11 @@
         <div class="row" id="voteRow" hidden>
           <span class="small" id="voteLabel">—</span>
           <button id="voteConfirmBtn" class="primary">Confirm</button>
+          <select id="judgeRuling" title="Judge's ruling" hidden>
+            <option value="">no ruling</option>
+            <option value="pass">Judge: pass</option>
+            <option value="fail">Judge: fail</option>
+          </select>
           <button id="voteCancelBtn">Cancel</button>
         </div>
         <div id="voteVoters" class="row muted" style="font-size:0.75rem" hidden></div>
@@ -383,6 +388,7 @@
           (state.chopping_block ? `· 🪓 <b>${esc(state.chopping_block.player_name)}</b> on the block ` : "") +
           ((state.deaths_to_announce || []).length ? `· 📣 to announce: <b>${esc(state.deaths_to_announce.join(", "))}</b> ` : "") +
           (state.winner ? `· 🏆 <b>${esc(state.winner)}</b> wins ` : state.game_over_hint ? `· ⚠️ ${esc(state.game_over_hint)} ` : "") +
+          (state.storyteller_note ? `· 📌 ${esc(state.storyteller_note)} ` : "") +
           (state.active_effect ? `· ✨ <b>${esc(state.active_effect.scene)}</b> playing ` : "") +
           `· ⏱ ${t.seconds ?? "?"}s ${t.is_running ? "▶" : "⏸"}`;
         renderDayControls();
@@ -565,7 +571,7 @@
         if (!name) return toast("Enter a nominee", "err");
         act(`Vote on ${name}`, () => api("POST", "/game/vote/start", { player_name: name, nominator: $("nominatorName").value.trim() || null }));
       };
-      $("voteConfirmBtn").onclick = () => act("Confirm vote", () => api("POST", "/game/vote/confirm", {}));
+      $("voteConfirmBtn").onclick = () => act("Confirm vote", () => api("POST", "/game/vote/confirm", { judge: $("judgeRuling").value || null }));
       $("voteCancelBtn").onclick = () => act("Cancel vote", () => api("POST", "/game/vote/cancel"));
 
       // The vote widget doubles as the tally: eligible voters render as
@@ -576,6 +582,8 @@
         const v = state?.vote_in_progress;
         $("voteRow").hidden = !v;
         $("voteVoters").hidden = !v;
+        $("judgeRuling").hidden = !state?.judge_available || !!v?.is_exile;
+        if ($("judgeRuling").hidden) $("judgeRuling").value = "";
         if (!v) return;
         $("voteLabel").textContent = `${v.player_name}: ${v.voters.length}`;
         const box = $("voteVoters");

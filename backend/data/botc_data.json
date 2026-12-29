@@ -283,7 +283,7 @@
         },
         {
           "name": "Beggar",
-          "description": "You must use a vote token to vote. If a dead player gives you theirs, you learn their alignment. You are sober & healthy.",
+          "description": "You must use a vote token to vote. Dead players may choose to give you theirs. If so, you learn their alignment. You are sober & healthy.",
           "icon_path": "beggar.png",
           "alignment": "unknown",
           "category": "traveler",
@@ -1128,12 +1128,17 @@
           ],
           "effect_rules": {
             "Drunk 1": {
+              "expires": "dusk",
+              "becomes": "Drunk 2",
               "ends_with_source": true
             },
             "Drunk 2": {
+              "expires": "dusk",
+              "becomes": "Drunk 3",
               "ends_with_source": true
             },
             "Drunk 3": {
+              "expires": "dusk",
               "ends_with_source": true
             }
           }
@@ -1156,8 +1161,18 @@
           "alignment": "good",
           "category": "townsfolk",
           "status_effects": [
-            "Everyone Is Drunk"
-          ]
+            "Everyone Is Drunk",
+            "Everyone Is Drunk Until Dusk"
+          ],
+          "effect_rules": {
+            "Everyone Is Drunk": {
+              "expires": "dusk",
+              "becomes": "Everyone Is Drunk Until Dusk"
+            },
+            "Everyone Is Drunk Until Dusk": {
+              "expires": "dusk"
+            }
+          }
         },
         {
           "name": "Tea Lady",

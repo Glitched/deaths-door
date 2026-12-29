@@ -18,7 +18,7 @@ use utoipa_axum::routes;
 
 use crate::app::{AppError, AppJson, AppResult, AppState};
 use crate::events::EventPayload;
-use crate::game_state::{ExecutionResult, GameState, NominationOutcome};
+use crate::game_state::{ExecutionResult, GameState, JudgeRuling, NominationOutcome};
 use crate::lighting::LightingScene;
 use crate::routes::game::{build_game_state_response, maybe_phase_auto_effects, GameStateResponse};
 use crate::routes::players::push_counts;
@@ -183,6 +183,12 @@ fn validate_nomination(
         return Ok(true);
     }
 
+    if let Some(block) = game.chopping_block().filter(|_| game.execution_forced()) {
+        return Err(AppError::bad_request(format!(
+            "Nominations are closed: the Judge forced {}'s execution",
+            block.player_name
+        )));
+    }
     if game.nominations_closed() {
         return Err(AppError::bad_request(match game.executed_today() {
             Some(name) => format!("Nominations are closed: {name} was already executed today"),
@@ -195,6 +201,12 @@ fn validate_nomination(
         )));
     }
     if let Some(name) = nominator {
+        if game.storyteller_nominates() {
+            return Err(AppError::bad_request(
+                "Only the Storyteller can nominate while the Bishop is in play; leave the \
+                 nominator out",
+            ));
+        }
         if !game.eligible_nominators().iter().any(|n| n == name) {
             return Err(AppError::bad_request(format!(
                 "{name} can't nominate (dead, or already nominated today)"
@@ -216,12 +228,40 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
             return Err(AppError::bad_request(format!("Duplicate voter: {voter}")));
         }
         if !is_exile && !eligible.contains(voter) {
-            return Err(AppError::bad_request(format!(
-                "{voter} has no vote (dead vote already spent)"
-            )));
+            return Err(AppError::bad_request(if game.voudon_votes() {
+                format!("{voter} can't vote: only the Voudon and the dead can")
+            } else {
+                format!("{voter} has no vote (dead vote already spent)")
+            }));
         }
     }
     Ok(())
+}
+
+/// Check that the Judge can rule on this nomination.
+fn validate_judge(game: &GameState, nominator: Option<&str>, is_exile: bool) -> AppResult<()> {
+    let judge = game.available_judge().ok_or_else(|| {
+        AppError::bad_request("No living Judge with an ability to use is in play")
+    })?;
+    if is_exile {
+        return Err(AppError::bad_request("The Judge can't rule on an exile"));
+    }
+    if nominator == Some(judge.name.as_str()) {
+        return Err(AppError::bad_request(
+            "The Judge can't rule on their own nomination",
+        ));
+    }
+    Ok(())
+}
+
+/// A vote that has been counted, ready to record.
+struct FinishedVote<'a> {
+    player_name: &'a str,
+    nominator: Option<&'a str>,
+    voters: &'a [String],
+    /// Counted total, if it differs from the number of voters.
+    votes: Option<u32>,
+    judge: Option<JudgeRuling>,
 }
 
 /// Validate and record a finished vote, returning its outcome. Shared by
@@ -230,29 +270,41 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
 /// vote is recorded as a call for exile.
 async fn resolve_nomination(
     state: &AppState,
-    player_name: &str,
-    nominator: Option<&str>,
-    voters: &[String],
-    votes: Option<u32>,
+    vote: FinishedVote<'_>,
     fire_drama: bool,
 ) -> AppResult<NominationOutcome> {
+    let FinishedVote {
+        player_name,
+        nominator,
+        voters,
+        votes,
+        judge,
+    } = vote;
     let mut outcome = NominationOutcome::BlockUnchanged;
     let change = state
         .manager
         .execute(|game| {
             let is_exile = validate_nomination(game, player_name, nominator)?;
             validate_voters(game, voters, is_exile)?;
+            if judge.is_some() {
+                validate_judge(game, nominator, is_exile)?;
+            }
             let votes = votes.unwrap_or(voters.len() as u32);
             let player_name = player_name.to_string();
             let nominator = nominator.map(str::to_string);
             if !is_exile {
-                outcome = game.resolve_votes(votes);
+                outcome = match judge {
+                    Some(JudgeRuling::Pass) => NominationOutcome::OnTheBlock,
+                    Some(JudgeRuling::Fail) => NominationOutcome::BlockUnchanged,
+                    None => game.resolve_votes(votes),
+                };
                 return Ok::<_, AppError>(Some(EventPayload::NominationRecorded {
                     player_name,
                     voters: voters.to_vec(),
                     votes,
                     nominator,
                     outcome: Some(outcome),
+                    judge,
                 }));
             }
             let exiled = votes as usize >= game.exile_threshold();
@@ -305,6 +357,9 @@ pub struct NominationRequest {
     /// Counted vote total, if it differs from the number of voters (e.g. a
     /// Bureaucrat's vote counts three times). Defaults to `voters.len()`.
     pub votes: Option<u32>,
+    /// The Judge forces the result: `pass` puts the nominee on the block for
+    /// good, `fail` keeps them off it. Spends the Judge's ability.
+    pub judge: Option<JudgeRuling>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -344,10 +399,13 @@ async fn record_nomination(
 ) -> AppResult<Json<NominationResponse>> {
     let outcome = resolve_nomination(
         &state,
-        &req.player_name,
-        req.nominator.as_deref(),
-        &req.voters,
-        req.votes,
+        FinishedVote {
+            player_name: &req.player_name,
+            nominator: req.nominator.as_deref(),
+            voters: &req.voters,
+            votes: req.votes,
+            judge: req.judge,
+        },
         true,
     )
     .await?;
@@ -456,6 +514,9 @@ pub struct ConfirmVoteRequest {
     /// Counted vote total, if it differs from the number of selected voters
     /// (e.g. a Bureaucrat's vote counts three times).
     pub votes: Option<u32>,
+    /// The Judge forces the result: `pass` puts the nominee on the block for
+    /// good, `fail` keeps them off it. Spends the Judge's ability.
+    pub judge: Option<JudgeRuling>,
 }
 
 /// Confirm the live tally: records the nomination and resolves the chopping
@@ -479,10 +540,13 @@ async fn confirm_vote(
     // Drama already played at vote/start; don't re-fire on the block change.
     match resolve_nomination(
         &state,
-        &session.player_name,
-        session.nominator.as_deref(),
-        &session.voters,
-        req.votes,
+        FinishedVote {
+            player_name: &session.player_name,
+            nominator: session.nominator.as_deref(),
+            voters: &session.voters,
+            votes: req.votes,
+            judge: req.judge,
+        },
         false,
     )
     .await

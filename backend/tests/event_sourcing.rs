@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use deaths_door::apply::{apply, replay};
 use deaths_door::event_store::EventStore;
-use deaths_door::events::{describe_event, ClearedEffect, EventPayload, GameEvent};
+use deaths_door::events::{describe_event, ClearedEffect, EventPayload, GameEvent, NextEffect};
 use deaths_door::game_state::{
     ChoppingBlock, ExecutionResult, GameState, NominationOutcome, Phase,
 };
@@ -15,6 +15,7 @@ fn cleared(player: &str, effect: &str, source: Option<&str>) -> ClearedEffect {
         player_name: player.to_string(),
         effect: effect.to_string(),
         source: source.map(str::to_string),
+        becomes: None,
     }
 }
 
@@ -809,6 +810,7 @@ fn all_payload_variants() -> Vec<EventPayload> {
             votes: 2,
             nominator: None,
             outcome: None,
+            judge: None,
         },
         EventPayload::PlayerExecuted {
             player_name: s("Alice"),
@@ -820,6 +822,15 @@ fn all_payload_variants() -> Vec<EventPayload> {
             character_name: s("Imp"),
             alignment: s("evil"),
             cleared_effects: vec![cleared("Cara", "Poisoned", Some("Pat"))],
+        },
+        EventPayload::NightBegan {
+            cleared_effects: vec![ClearedEffect {
+                becomes: Some(NextEffect {
+                    effect: s("Drunk 2"),
+                    expires: Some(Expiry::Dusk),
+                }),
+                ..cleared("Cara", "Drunk 3", Some("Cy"))
+            }],
         },
         EventPayload::PlayersReordered {
             names: vec![s("Bob"), s("Alice")],
@@ -836,6 +847,7 @@ fn all_payload_variants() -> Vec<EventPayload> {
             votes: 1,
             nominator: Some(s("Bob")),
             outcome: Some(NominationOutcome::OnTheBlock),
+            judge: None,
         },
         EventPayload::ExileRecorded {
             player_name: s("Tess"),
@@ -1088,6 +1100,7 @@ fn nominations_resolve_the_chopping_block() {
                     votes,
                     nominator: None,
                     outcome: None,
+                    judge: None,
                 },
             ),
         )
@@ -1178,6 +1191,7 @@ fn a_tie_stands_for_the_rest_of_the_day() {
                     votes,
                     nominator: None,
                     outcome: None,
+                    judge: None,
                 },
             ),
         )
@@ -1293,6 +1307,7 @@ fn nominations_spend_dead_votes_and_beat_uncounted_blocks() {
                 votes: 2,
                 nominator: None,
                 outcome: None,
+                judge: None,
             },
         ),
     );
@@ -1596,6 +1611,7 @@ fn nominate(state: &GameState, name: &str) -> GameState {
                 votes: 0,
                 nominator: None,
                 outcome: None,
+                judge: None,
             },
         ),
     )
@@ -1732,6 +1748,7 @@ fn recorded_vote_outcomes_are_not_recalculated() {
             votes: 0,
             nominator: None,
             outcome,
+            judge: None,
         };
         apply(&state, &evt(&state, event)).chopping_block()
     };

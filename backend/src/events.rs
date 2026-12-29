@@ -8,11 +8,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::game_state::{ExecutionResult, NominationOutcome};
+use crate::game_state::{ExecutionResult, JudgeRuling, NominationOutcome};
 use crate::status_effect::Expiry;
 
 /// A reminder removed as a consequence of another event. Stored as
-/// `[player, effect]`, or `[player, effect, source]` when the source is known.
+/// `[player, effect]`, or `[player, effect, source]` when the source is known,
+/// or as an object when another reminder takes its place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ClearedEffectWire", into = "ClearedEffectWire")]
 pub struct ClearedEffect {
@@ -21,34 +22,74 @@ pub struct ClearedEffect {
     /// The player whose ability caused it. `None` clears only a reminder that
     /// has no recorded source.
     pub source: Option<String>,
+    /// The reminder that takes its place (a multi-day effect counting its days).
+    pub becomes: Option<NextEffect>,
+}
+
+impl ClearedEffect {
+    /// One line on what happened to the reminder.
+    pub fn describe(&self) -> String {
+        match &self.becomes {
+            Some(next) => format!(
+                "{}: {} became {}",
+                self.player_name, self.effect, next.effect
+            ),
+            None => format!("{} lost {}", self.player_name, self.effect),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextEffect {
+    pub effect: String,
+    pub expires: Option<Expiry>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum ClearedEffectWire {
+    Replaced {
+        player_name: String,
+        effect: String,
+        source: Option<String>,
+        becomes: NextEffect,
+    },
     Sourced(String, String, String),
     Unsourced(String, String),
 }
 
 impl From<ClearedEffectWire> for ClearedEffect {
     fn from(wire: ClearedEffectWire) -> Self {
-        let (player_name, effect, source) = match wire {
-            ClearedEffectWire::Sourced(p, e, s) => (p, e, Some(s)),
-            ClearedEffectWire::Unsourced(p, e) => (p, e, None),
+        let (player_name, effect, source, becomes) = match wire {
+            ClearedEffectWire::Replaced {
+                player_name,
+                effect,
+                source,
+                becomes,
+            } => (player_name, effect, source, Some(becomes)),
+            ClearedEffectWire::Sourced(p, e, s) => (p, e, Some(s), None),
+            ClearedEffectWire::Unsourced(p, e) => (p, e, None, None),
         };
         ClearedEffect {
             player_name,
             effect,
             source,
+            becomes,
         }
     }
 }
 
 impl From<ClearedEffect> for ClearedEffectWire {
     fn from(c: ClearedEffect) -> Self {
-        match c.source {
-            Some(s) => ClearedEffectWire::Sourced(c.player_name, c.effect, s),
-            None => ClearedEffectWire::Unsourced(c.player_name, c.effect),
+        match (c.becomes, c.source) {
+            (Some(becomes), source) => ClearedEffectWire::Replaced {
+                player_name: c.player_name,
+                effect: c.effect,
+                source,
+                becomes,
+            },
+            (None, Some(s)) => ClearedEffectWire::Sourced(c.player_name, c.effect, s),
+            (None, None) => ClearedEffectWire::Unsourced(c.player_name, c.effect),
         }
     }
 }
@@ -193,6 +234,9 @@ pub enum EventPayload {
         /// it out.
         #[serde(default)]
         outcome: Option<NominationOutcome>,
+        /// The Judge forced the result, spending their ability.
+        #[serde(default)]
+        judge: Option<JudgeRuling>,
     },
     /// The town voted on exiling a traveler. Not an execution: anyone may
     /// support it and no dead votes are spent.
@@ -285,15 +329,21 @@ impl GameEvent {
 
 /// `" (cleared: Poisoned from Alice)"`, or nothing if no reminders ended.
 fn describe_cleared(cleared: &[ClearedEffect]) -> String {
-    if cleared.is_empty() {
-        return String::new();
+    let (replaced, ended): (Vec<_>, Vec<_>) = cleared.iter().partition(|c| c.becomes.is_some());
+    let mut parts = Vec::new();
+    if !ended.is_empty() {
+        let effects: Vec<String> = ended
+            .iter()
+            .map(|c| format!("{} from {}", c.effect, c.player_name))
+            .collect();
+        parts.push(format!("cleared: {}", effects.join(", ")));
     }
-    let effects = cleared
-        .iter()
-        .map(|c| format!("{} from {}", c.effect, c.player_name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(" (cleared: {effects})")
+    parts.extend(replaced.iter().map(|c| c.describe()));
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
+    }
 }
 
 /// Return a human-readable description of an event payload.
@@ -445,14 +495,20 @@ pub fn describe_event(payload: &EventPayload) -> String {
             voters,
             votes,
             nominator,
+            judge,
             ..
         } => {
+            let ruling = match judge {
+                Some(JudgeRuling::Pass) => ", forced to pass by the Judge",
+                Some(JudgeRuling::Fail) => ", forced to fail by the Judge",
+                None => "",
+            };
             let by = nominator
                 .as_ref()
                 .map(|n| format!(" by {n}"))
                 .unwrap_or_default();
             format!(
-                "{player_name} was nominated{by}: {votes} vote{} ({})",
+                "{player_name} was nominated{by}: {votes} vote{} ({}){ruling}",
                 if *votes == 1 { "" } else { "s" },
                 voters.join(", ")
             )
