@@ -15,26 +15,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serialport::{DataBits, Parity, SerialPort, SerialPortType, StopBits};
 
 use crate::lock::LockExt;
 
-const DMX_BAUD: u32 = 250_000;
-const FTDI_VID: u16 = 0x0403;
 const UNIVERSE_SIZE: usize = 512;
-
-/// Refresh interval for the transmitter thread (~40 frames/second; DMX
-/// receivers expect roughly 20-44 Hz). One 513-byte frame at 250kbaud takes
-/// ~23ms on the wire, so this mostly just paces the loop.
-const FRAME_INTERVAL: Duration = Duration::from_millis(25);
-/// BREAK length. The spec minimum is 88µs; longer is always legal, and OS
-/// sleep granularity means we may well overshoot — that's fine.
-const BREAK_DURATION: Duration = Duration::from_micros(200);
-/// Mark-after-break length (spec minimum 8µs, may be up to 1s).
-const MAB_DURATION: Duration = Duration::from_micros(20);
 
 // XPCLEOYZ 60W moving head channel offsets (11-channel mode).
 const OFF_PAN: usize = 0;
@@ -124,80 +110,12 @@ pub struct PlayerPosition {
     pub tilt: i64,
 }
 
-fn find_ftdi_port() -> Option<String> {
-    let ports = serialport::available_ports().ok()?;
-    for port in ports {
-        if let SerialPortType::UsbPort(info) = &port.port_type {
-            let manu = info.manufacturer.clone().unwrap_or_default().to_uppercase();
-            let product = info.product.clone().unwrap_or_default().to_uppercase();
-            let is_ftdi = info.vid == FTDI_VID
-                || manu.contains("FTDI")
-                || product.contains("FTDI")
-                || product.contains("FT232");
-            if is_ftdi {
-                tracing::info!("Found FTDI device: {} ({product})", port.port_name);
-                return Some(port.port_name);
-            }
-        }
-    }
-    tracing::warn!("No FTDI device found");
-    None
-}
+#[cfg(feature = "lights")]
+use dmx::start_transmitter;
 
-fn open_port() -> Result<(Box<dyn SerialPort>, String), String> {
-    let port_name = find_ftdi_port().ok_or("No FTDI/OpenDMX device found")?;
-    let port = serialport::new(&port_name, DMX_BAUD)
-        .data_bits(DataBits::Eight)
-        .parity(Parity::None)
-        .stop_bits(StopBits::Two)
-        .timeout(Duration::from_secs(1))
-        .open()
-        .map_err(|e| format!("Failed to open serial port {port_name}: {e}"))?;
-    Ok((port, port_name))
-}
-
-/// Send one DMX frame: BREAK, mark-after-break, then the start code and all
-/// 512 channel values. `frame` must be the 513-byte wire frame (frame[0] is
-/// the 0x00 start code).
-fn send_frame(port: &mut dyn SerialPort, frame: &[u8]) -> Result<(), String> {
-    port.set_break().map_err(|e| format!("set break: {e}"))?;
-    std::thread::sleep(BREAK_DURATION);
-    port.clear_break()
-        .map_err(|e| format!("clear break: {e}"))?;
-    std::thread::sleep(MAB_DURATION);
-    port.write_all(frame).map_err(|e| format!("write: {e}"))?;
-    // Drain the OS transmit buffer before returning, so the next frame's
-    // BREAK can't cut this frame short.
-    port.flush().map_err(|e| format!("flush: {e}"))?;
-    Ok(())
-}
-
-/// Transmitter loop: stream the shadow universe to the port at a fixed rate,
-/// forever. Errors are logged once per outage rather than 40x/second.
-fn run_transmitter(mut port: Box<dyn SerialPort>, universe: Arc<Mutex<[u8; UNIVERSE_SIZE]>>) {
-    let mut frame = [0u8; UNIVERSE_SIZE + 1]; // frame[0] stays 0x00 (start code)
-    let mut failing = false;
-    loop {
-        let started = Instant::now();
-        frame[1..].copy_from_slice(&universe.lock_recover()[..]);
-        match send_frame(port.as_mut(), &frame) {
-            Ok(()) => {
-                if failing {
-                    tracing::info!("DMX transmission recovered");
-                    failing = false;
-                }
-            }
-            Err(e) => {
-                if !failing {
-                    tracing::warn!("DMX transmission failing (will keep retrying): {e}");
-                    failing = true;
-                }
-            }
-        }
-        if let Some(remaining) = FRAME_INTERVAL.checked_sub(started.elapsed()) {
-            std::thread::sleep(remaining);
-        }
-    }
+#[cfg(not(feature = "lights"))]
+fn start_transmitter(_: &Arc<Mutex<[u8; UNIVERSE_SIZE]>>) -> Result<String, String> {
+    Err("This server was built without lights".to_string())
 }
 
 struct PositionsInner {
@@ -232,27 +150,13 @@ impl LightingManager {
             .unwrap_or_else(|_| PathBuf::from("assets/lighting_positions.json"));
 
         let universe = Arc::new(Mutex::new([0u8; UNIVERSE_SIZE]));
-        let port_name = match open_port() {
-            Ok((port, name)) => {
-                let shadow = Arc::clone(&universe);
-                let spawned = std::thread::Builder::new()
-                    .name("dmx-transmitter".to_string())
-                    .spawn(move || run_transmitter(port, shadow));
-                match spawned {
-                    Ok(_) => {
-                        tracing::info!("Streaming DMX on {name}");
-                        Some(name)
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to spawn DMX transmitter thread: {e}");
-                        None
-                    }
-                }
+        let port_name = match start_transmitter(&universe) {
+            Ok(name) => {
+                tracing::info!("Streaming DMX on {name}");
+                Some(name)
             }
             Err(e) => {
-                tracing::warn!(
-                    "Failed to initialize DMX controller: {e}. Continuing without lighting support."
-                );
+                tracing::warn!("{e}. Continuing without lighting support.");
                 None
             }
         };
@@ -489,5 +393,118 @@ fn save_positions(file: &Path, positions: &HashMap<i64, PlayerPosition>) {
             }
         }
         Err(e) => tracing::error!("Failed to serialize player positions: {e}"),
+    }
+}
+
+/// The serial side: finding the interface and streaming the universe to it.
+#[cfg(feature = "lights")]
+mod dmx {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serialport::{DataBits, Parity, SerialPort, SerialPortType, StopBits};
+
+    use super::UNIVERSE_SIZE;
+    use crate::lock::LockExt;
+
+    const DMX_BAUD: u32 = 250_000;
+    const FTDI_VID: u16 = 0x0403;
+    /// Refresh interval for the transmitter thread (~40 frames/second; DMX
+    /// receivers expect roughly 20-44 Hz). One 513-byte frame at 250kbaud takes
+    /// ~23ms on the wire, so this mostly just paces the loop.
+    const FRAME_INTERVAL: Duration = Duration::from_millis(25);
+    /// BREAK length. The spec minimum is 88µs; longer is always legal, and OS
+    /// sleep granularity means we may well overshoot — that's fine.
+    const BREAK_DURATION: Duration = Duration::from_micros(200);
+    /// Mark-after-break length (spec minimum 8µs, may be up to 1s).
+    const MAB_DURATION: Duration = Duration::from_micros(20);
+
+    /// Stream `universe` from a thread of its own. Returns the port's name.
+    pub(super) fn start_transmitter(
+        universe: &Arc<Mutex<[u8; UNIVERSE_SIZE]>>,
+    ) -> Result<String, String> {
+        let (port, name) = open_port()?;
+        let shadow = Arc::clone(universe);
+        std::thread::Builder::new()
+            .name("dmx-transmitter".to_string())
+            .spawn(move || run_transmitter(port, shadow))
+            .map_err(|e| format!("Failed to spawn DMX transmitter thread: {e}"))?;
+        Ok(name)
+    }
+
+    fn find_ftdi_port() -> Option<String> {
+        let ports = serialport::available_ports().ok()?;
+        for port in ports {
+            if let SerialPortType::UsbPort(info) = &port.port_type {
+                let manu = info.manufacturer.clone().unwrap_or_default().to_uppercase();
+                let product = info.product.clone().unwrap_or_default().to_uppercase();
+                let is_ftdi = info.vid == FTDI_VID
+                    || manu.contains("FTDI")
+                    || product.contains("FTDI")
+                    || product.contains("FT232");
+                if is_ftdi {
+                    tracing::info!("Found FTDI device: {} ({product})", port.port_name);
+                    return Some(port.port_name);
+                }
+            }
+        }
+        tracing::warn!("No FTDI device found");
+        None
+    }
+
+    fn open_port() -> Result<(Box<dyn SerialPort>, String), String> {
+        let port_name = find_ftdi_port().ok_or("No FTDI/OpenDMX device found")?;
+        let port = serialport::new(&port_name, DMX_BAUD)
+            .data_bits(DataBits::Eight)
+            .parity(Parity::None)
+            .stop_bits(StopBits::Two)
+            .timeout(Duration::from_secs(1))
+            .open()
+            .map_err(|e| format!("Failed to open serial port {port_name}: {e}"))?;
+        Ok((port, port_name))
+    }
+
+    /// Send one DMX frame: BREAK, mark-after-break, then the start code and all
+    /// 512 channel values. `frame` must be the 513-byte wire frame (frame[0] is
+    /// the 0x00 start code).
+    fn send_frame(port: &mut dyn SerialPort, frame: &[u8]) -> Result<(), String> {
+        port.set_break().map_err(|e| format!("set break: {e}"))?;
+        std::thread::sleep(BREAK_DURATION);
+        port.clear_break()
+            .map_err(|e| format!("clear break: {e}"))?;
+        std::thread::sleep(MAB_DURATION);
+        port.write_all(frame).map_err(|e| format!("write: {e}"))?;
+        // Drain the OS transmit buffer before returning, so the next frame's
+        // BREAK can't cut this frame short.
+        port.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(())
+    }
+
+    /// Transmitter loop: stream the shadow universe to the port at a fixed rate,
+    /// forever. Errors are logged once per outage rather than 40x/second.
+    fn run_transmitter(mut port: Box<dyn SerialPort>, universe: Arc<Mutex<[u8; UNIVERSE_SIZE]>>) {
+        let mut frame = [0u8; UNIVERSE_SIZE + 1]; // frame[0] stays 0x00 (start code)
+        let mut failing = false;
+        loop {
+            let started = Instant::now();
+            frame[1..].copy_from_slice(&universe.lock_recover()[..]);
+            match send_frame(port.as_mut(), &frame) {
+                Ok(()) => {
+                    if failing {
+                        tracing::info!("DMX transmission recovered");
+                        failing = false;
+                    }
+                }
+                Err(e) => {
+                    if !failing {
+                        tracing::warn!("DMX transmission failing (will keep retrying): {e}");
+                        failing = true;
+                    }
+                }
+            }
+            if let Some(remaining) = FRAME_INTERVAL.checked_sub(started.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+        }
     }
 }

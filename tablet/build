@@ -1,0 +1,24 @@
+#!/bin/bash
+# Build the app for the tablet, on this Mac: the program and the files it needs, in target/tablet.
+# Needs the pad3-os repository next to this one, for its GPUI, cross-compiler and copy of the tablet's libraries.
+set -euo pipefail
+cd "$(dirname "$0")"
+PAD3="$(cd ../../pad3-os && pwd)"
+export PATH="$(dirname "$(rustup which --toolchain 1.100.0 cargo)"):$PATH"
+. "$PAD3/tools/gpui-env"
+export AR_aarch64_unknown_linux_gnu="$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-ar 2>/dev/null | head -1 || true)"
+[ -n "$AR_aarch64_unknown_linux_gnu" ] || export AR_aarch64_unknown_linux_gnu="$(ls "$HOME"/.rustup/toolchains/stable-*/lib/rustlib/*/bin/llvm-ar | head -1)"
+OUT="$PWD/target/tablet"
+
+# The TV's page and the app don't depend on each other.
+(cd ../frontend && npx --no-install tsc -b && npx --no-install vite build --logLevel warn) &
+WEB=$!
+cargo build --release --locked --target aarch64-unknown-linux-gnu
+wait $WEB
+
+rm -rf "$OUT"
+mkdir -p "$OUT/bin" "$OUT/share/deaths-door/static/app"
+cp target/aarch64-unknown-linux-gnu/release/deaths-door "$OUT/bin/"
+cp -R ../backend/static/{icons,debug.html,role.html,favicon.ico} "$OUT/share/deaths-door/static/"
+cp -R ../frontend/dist/. "$OUT/share/deaths-door/static/app/"
+du -sh "$OUT"

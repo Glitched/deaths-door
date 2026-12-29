@@ -31,7 +31,9 @@ cargo fmt --check
 cargo clippy --all-targets
 ```
 
-Useful env vars: `PORT` (default 8000), `DATABASE_PATH` (default `games.db`), `SAMPLE_GAME=true`, `LIGHTING_POSITIONS_PATH` (default `assets/lighting_positions.json`), `DEATHS_DOOR_MUTE=1` (skip all audio playback; lights/overlay unaffected), `RUST_LOG` (e.g. `info`, `debug`).
+`cargo test --no-default-features` builds without the `sound` and `lights` features, as the tablet app does.
+
+Useful env vars: `PORT` (default 8000), `DATABASE_PATH` (default `games.db`), `SAMPLE_GAME=true`, `LIGHTING_POSITIONS_PATH` (default `assets/lighting_positions.json`), `DEATHS_DOOR_RESOURCES` (the folder with `static/` and `assets/`; found by itself otherwise, see `config::resource_dir`), `DEATHS_DOOR_MUTE=1` (skip all audio playback; lights/overlay unaffected), `RUST_LOG` (e.g. `info`, `debug`).
 
 ### Frontend (Vite + React)
 ```bash
@@ -41,6 +43,16 @@ npm run dev      # dev server at :5173 (proxies /api/* to backend:8000)
 npm run build
 npm run lint
 ```
+
+### Tablet app (Rust / GPUI)
+```bash
+cd tablet
+cargo run        # run it on the Mac (PORT=8010 if 8000 is taken)
+cargo test
+./build          # cross-build for the tablet, with the TV page, into target/tablet
+./install        # copy that to the tablet over USB (PAD_HOST=ADDRESS for Wi-Fi); "install off" removes it
+```
+Needs the `pad3-os` repository cloned next to this one: GPUI, the cross-compiler, and SSH to the tablet come from there. CI doesn't build it.
 
 ### Root level
 ```bash
@@ -93,6 +105,8 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 **DMX Lighting** (`lighting.rs`): Optional serial connection (`serialport`) to OpenDMX/FTDI USB interfaces for moving head lights and a fog machine. Public methods write a shadow copy of the 512-channel DMX universe; a background transmitter thread streams it continuously (~40Hz) with proper BREAK/start-code framing. Player spotlight calibration persists to `LIGHTING_POSITIONS_PATH`. **Sound** (`sound.rs`) uses `rodio`; **APNS** (`apns.rs`) uses `reqwest` + `jsonwebtoken` (ES256). All degrade gracefully when hardware/keys are absent.
 
 **Scene Effects** (`effects.rs`): `POST /lights/scene/{name}` runs a scene as a coordinated effect: a timed DMX cue sequence (`build_cues()`), the scene's paired sound (death→death, drama→drama, goodnight→music_box, morning→rooster, reveal→drumroll, alarm→alarm, sad_trumpet→sad_trumpet, wilhelm→wilhelm; `?silent=true` to skip, `?sound=<name>` to swap in any sound from `/sounds/list`), and an `ActiveEffect {id, scene, duration_ms}` surfaced in `/game/state` and SSE frames so the overlay plays a matching full-screen visual (`EffectOverlay.tsx` + keyframes in `index.css`). Effect length follows the chosen sound's audio duration; dimmer fades are interpolated at ~30 steps/s. A new trigger supersedes any running effect. **Auto-effects** (`GET`/`POST /lights/auto_effects`, all default off, in-memory only): individually togglable hooks that fire death on a player dying, drama on a nomination, and goodnight/morning when the night-step bookmark crosses the day/night boundary (day = "Dawn").
+
+**Tablet app** (`tablet/`): a native storyteller app for a OnePlus Pad 3 running Denial (Arch Linux ARM), as a crate of its own with its own lock file and Rust version. It embeds the backend as a library (`app::serve`) to host a game, or connects to a server elsewhere; either way `link.rs` follows `/game/stream` over HTTP, and the screens (`ui/`) only see `GameStateResponse`, the backend's own type. So types in that response need `Deserialize` too. Dropping a `Session` stops the server. The TV opens `/overlay` from the tablet. Saved games are in `~/.local/share/deaths-door`. The screens are placeholders until the design is settled, and don't change the game yet.
 
 **Served pages** (`app.rs`): besides the JSON API, the backend serves the built React app from `static/app` (fallback route — `/overlay` is the projector overlay), a standalone role-reveal screen at `/reveal` (`static/role.html`), and an interactive dev console at `/debug` (`static/debug.html`). The `/debug` console subscribes to the SSE stream and exposes buttons that drive game state (day cycle, live vote tally, night phase, reveals, etc.) — handy for testing without the iOS app. `/static/*` serves the remaining assets.
 

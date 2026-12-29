@@ -4,9 +4,8 @@
 //! fire-and-forget on a dedicated thread (rodio's output stream is not `Send`),
 //! and degrades gracefully when no audio device is available.
 
-use std::fs::File;
-use std::io::BufReader;
-use std::path::PathBuf;
+#[cfg(feature = "sound")]
+use std::{fs::File, io::BufReader, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,12 +79,19 @@ pub fn sounds_by_category() -> Vec<(&'static str, Vec<SoundName>)> {
 
 /// Duration of a sound's audio file, if it exists and can be decoded. Used as
 /// the length hint for the lighting/overlay effect that accompanies it.
+#[cfg(feature = "sound")]
 pub fn duration(sound: SoundName) -> Option<std::time::Duration> {
     use rodio::Source;
     let path = sound_path(sound)?;
     let file = File::open(&path).ok()?;
     let decoder = rodio::Decoder::new(BufReader::new(file)).ok()?;
     decoder.total_duration()
+}
+
+/// Built without sound, so there is no audio to match.
+#[cfg(not(feature = "sound"))]
+pub fn duration(_: SoundName) -> Option<std::time::Duration> {
+    None
 }
 
 /// Whether server-wide audio mute is on (checked at each play, so tests and
@@ -96,18 +102,13 @@ fn muted() -> bool {
         .unwrap_or(false)
 }
 
-/// Locate the wav file for a sound, checking a few candidate asset locations.
+/// The wav file for a sound, if it is there.
+#[cfg(feature = "sound")]
 fn sound_path(sound: SoundName) -> Option<PathBuf> {
-    let file = format!("{}.wav", sound.value());
-    let candidates = [
-        // Relative to the current working directory (when run via `cargo run`).
-        PathBuf::from("assets/sound_fx").join(&file),
-        // Relative to the crate root (when run from elsewhere).
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/sound_fx")
-            .join(&file),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    let path = crate::config::resource_dir()
+        .join("assets/sound_fx")
+        .join(format!("{}.wav", sound.value()));
+    path.exists().then_some(path)
 }
 
 #[derive(Clone, Default)]
@@ -134,42 +135,52 @@ impl SoundFx {
         if muted() {
             return Ok(());
         }
-        let Some(path) = sound_path(sound) else {
-            return Err(format!("sound file not found for '{}'", sound.value()));
-        };
-
-        // rodio's output stream is `!Send`, so setup + playback must live on one
-        // thread. Set up there, report whether playback started, then play out.
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        std::thread::spawn(move || {
-            let started = (|| -> Result<(rodio::OutputStream, rodio::Sink), String> {
-                let (stream, handle) = rodio::OutputStream::try_default()
-                    .map_err(|e| format!("no audio output device: {e}"))?;
-                let sink = rodio::Sink::try_new(&handle)
-                    .map_err(|e| format!("could not create audio sink: {e}"))?;
-                let file = File::open(&path)
-                    .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-                let source = rodio::Decoder::new(BufReader::new(file))
-                    .map_err(|e| format!("could not decode {}: {e}", path.display()))?;
-                sink.append(source);
-                Ok((stream, sink))
-            })();
-
-            match started {
-                Ok((stream, sink)) => {
-                    let _ = tx.send(Ok(()));
-                    sink.sleep_until_end();
-                    drop(stream); // keep the output stream alive until playback ends
-                }
-                Err(e) => {
-                    tracing::warn!("sound playback failed: {e}");
-                    let _ = tx.send(Err(e));
-                }
-            }
-        });
-
-        // Wait for the start result (decoding a short clip takes milliseconds).
-        rx.recv()
-            .unwrap_or_else(|_| Err("audio thread terminated before reporting".to_string()))
+        play_file(sound)
     }
+}
+
+#[cfg(not(feature = "sound"))]
+fn play_file(_: SoundName) -> Result<(), String> {
+    Err("this server was built without sound".to_string())
+}
+
+#[cfg(feature = "sound")]
+fn play_file(sound: SoundName) -> Result<(), String> {
+    let Some(path) = sound_path(sound) else {
+        return Err(format!("sound file not found for '{}'", sound.value()));
+    };
+
+    // rodio's output stream is `!Send`, so setup + playback must live on one
+    // thread. Set up there, report whether playback started, then play out.
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let started = (|| -> Result<(rodio::OutputStream, rodio::Sink), String> {
+            let (stream, handle) = rodio::OutputStream::try_default()
+                .map_err(|e| format!("no audio output device: {e}"))?;
+            let sink = rodio::Sink::try_new(&handle)
+                .map_err(|e| format!("could not create audio sink: {e}"))?;
+            let file =
+                File::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+            let source = rodio::Decoder::new(BufReader::new(file))
+                .map_err(|e| format!("could not decode {}: {e}", path.display()))?;
+            sink.append(source);
+            Ok((stream, sink))
+        })();
+
+        match started {
+            Ok((stream, sink)) => {
+                let _ = tx.send(Ok(()));
+                sink.sleep_until_end();
+                drop(stream); // keep the output stream alive until playback ends
+            }
+            Err(e) => {
+                tracing::warn!("sound playback failed: {e}");
+                let _ = tx.send(Err(e));
+            }
+        }
+    });
+
+    // Wait for the start result (decoding a short clip takes milliseconds).
+    rx.recv()
+        .unwrap_or_else(|_| Err("audio thread terminated before reporting".to_string()))
 }

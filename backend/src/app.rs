@@ -1,5 +1,6 @@
 //! Application wiring: shared state, error type, and the axum router.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
@@ -11,6 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::json;
+use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -362,6 +364,17 @@ fn finish_spec(api: utoipa::openapi::OpenApi) -> serde_json::Value {
     spec
 }
 
+/// Answer requests on `listener` until `shutdown` resolves.
+pub async fn serve(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
 /// Build the full application router.
 pub fn build_router(state: AppState) -> Router {
     let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
@@ -376,6 +389,7 @@ pub fn build_router(state: AppState) -> Router {
         .split_for_parts();
 
     let spec = finish_spec(api);
+    let files = crate::config::resource_dir().join("static");
     let router = router
         .route("/health", get(health))
         .route(
@@ -385,15 +399,15 @@ pub fn build_router(state: AppState) -> Router {
                 async move { Json(spec) }
             }),
         )
-        .route_service("/reveal", ServeFile::new("static/role.html"))
+        .route_service("/reveal", ServeFile::new(files.join("role.html")))
         // SSE inspector: raw game-state dump for debugging.
-        .route_service("/debug", ServeFile::new("static/debug.html"))
-        .nest_service("/static", ServeDir::new("static"))
+        .route_service("/debug", ServeFile::new(files.join("debug.html")))
+        .nest_service("/static", ServeDir::new(&files))
         // Serve the built frontend (if present) as a fallback so API routes win.
         // Unknown paths fall back to index.html (with a 200) so the SPA's
         // client-side routes (e.g. /overlay) work when served from the backend.
         .fallback_service(
-            ServeDir::new("static/app").fallback(ServeFile::new("static/app/index.html")),
+            ServeDir::new(files.join("app")).fallback(ServeFile::new(files.join("app/index.html"))),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),

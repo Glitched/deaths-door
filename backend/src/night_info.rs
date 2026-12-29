@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::alignment::Alignment;
@@ -16,7 +16,7 @@ use crate::night_step::{NightStep, Wakes};
 use crate::status_effect::{PlayerId, IS_THE_DRUNK};
 
 /// A night step with everything needed to run it.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NightStepOut {
     #[serde(flatten)]
     pub step: NightStep,
@@ -35,7 +35,7 @@ pub struct NightStepOut {
 }
 
 /// Something to show a player.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NightCard {
     pub show_to: Vec<String>,
     pub title: String,
@@ -51,7 +51,7 @@ pub struct NightCard {
 }
 
 /// Whether the player has to be given the true answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Honesty {
     MustBeTrue,
@@ -62,26 +62,26 @@ pub enum Honesty {
     MustBeFalse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ShownInfo {
     pub night: u32,
     pub shown: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PlayerCharacter {
     pub player: String,
     pub character: CharacterOut,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PickAnswer {
     pub player: String,
     /// Why picking them gets this answer, e.g. "Demon".
     pub because: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CardContent {
     Number {

@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::game_manager::GameManager;
@@ -41,7 +41,7 @@ impl VoteTally {
 }
 
 /// A vote currently being tallied, surfaced in `/game/state` and SSE frames.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct VoteInProgress {
     /// The nominated player.
     pub player_name: String,

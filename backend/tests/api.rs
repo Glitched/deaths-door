@@ -586,10 +586,14 @@ async fn scene_effect_lifecycle() {
     assert_eq!(body["effect"]["scene"], "death");
     assert_eq!(body["sound"], json!(null));
     let duration = body["effect"]["duration_ms"].as_u64().unwrap();
-    assert!(
-        (1000..3000).contains(&duration),
-        "death effect should follow its ~1.5s audio, got {duration}ms"
-    );
+    if cfg!(feature = "sound") {
+        assert!(
+            (1000..3000).contains(&duration),
+            "death effect should follow its ~1.5s audio, got {duration}ms"
+        );
+    } else {
+        assert_eq!(duration, 3000);
+    }
 
     // While playing, the effect is visible in the game state snapshot.
     let (_, state) = get(&app, "/game/state").await;

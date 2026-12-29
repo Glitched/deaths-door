@@ -13,6 +13,13 @@ path = "src/main.rs"
 name = "deaths_door"
 path = "src/lib.rs"
 
+[features]
+default = ["sound", "lights"]
+# Playing sounds, and the DMX lights and fog machine. The tablet app leaves both
+# out: they need system libraries there.
+sound = ["dep:rodio"]
+lights = ["dep:serialport"]
+
 [dependencies]
 # Web framework
 axum = { version = "0.8", features = ["macros"] }
@@ -47,8 +54,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "htt
 jsonwebtoken = "9"
 
 # Hardware
-serialport = "4"
-rodio = "0.19"
+serialport = { version = "4", optional = true }
+rodio = { version = "0.19", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

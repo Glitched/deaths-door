@@ -67,7 +67,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 // --- Shared state serialization ---
 
 /// The full game-state snapshot pushed over SSE and embedded in `/game/state`.
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GameStateBase {
     pub game_id: Uuid,
     /// How many events the game has; also its position for rewind and fork.
@@ -204,7 +204,7 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
 
 /// Full `/game/state` response: the snapshot plus ephemeral live state (timer,
 /// playing scene effect).
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GameStateResponse {
     /// Goes up with every change to anything here, including the timer and an
     /// open vote. Ignore a state with a lower number than the last one shown.

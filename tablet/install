@@ -1,0 +1,15 @@
+#!/bin/bash
+# Put the built app on the tablet, for the current user only. "install off" removes it, and keeps the saved games.
+# Over USB, or PAD_HOST=ADDRESS for Wi-Fi. Saved games are in ~/.local/share/deaths-door on the tablet.
+set -euo pipefail
+cd "$(dirname "$0")"
+PAD="$(cd ../../pad3-os && pwd)/tools/pad"
+APP=.local/lib/deaths-door ENTRY=.local/share/applications/deaths-door.desktop
+if [ "${1:-}" = off ]; then "$PAD" "rm -rf ~/$APP ~/$ENTRY"; echo "Removed. The saved games are still there."; exit; fi
+[ -x target/tablet/bin/deaths-door ] || { echo "Run tablet/build first."; exit 1; }
+# Beside the old one until it is complete, so a dropped connection breaks nothing.
+COPYFILE_DISABLE=1 tar -cz --no-xattrs -C target/tablet . | "$PAD" "set -e; cd; rm -rf $APP.new; mkdir -p $APP.new .local/share/applications; tar -xz -C $APP.new
+if ldd $APP.new/bin/deaths-door | grep 'not found'; then rm -rf $APP.new; exit 1; fi
+rm -rf $APP; mv $APP.new $APP
+printf '%s\n' '[Desktop Entry]' Type=Application \"Name=Death's Door\" 'Comment=Run a game of Blood on the Clocktower' \"Exec=\$HOME/$APP/bin/deaths-door\" \"Icon=\$HOME/$APP/share/deaths-door/static/icons/imp.png\" Terminal=false 'Categories=Game;' > $ENTRY"
+echo "Installed. Open Death's Door from the tablet's apps."

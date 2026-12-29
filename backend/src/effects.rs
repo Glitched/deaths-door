@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::game_manager::GameManager;
@@ -54,7 +54,7 @@ pub struct AutoEffects {
 
 /// A scene effect currently playing, included in `/game/state` and SSE frames.
 /// The overlay replays its visual whenever `id` changes.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ActiveEffect {
     /// Monotonically increasing trigger id.
     pub id: u64,

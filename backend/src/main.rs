@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use deaths_door::app::{build_router, AppState};
+use deaths_door::app::{serve, AppState};
 
 #[tokio::main]
 async fn main() {
@@ -24,7 +24,6 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "games.db".to_string());
     let state = AppState::new(&db_path)?;
-    let app = build_router(state);
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -34,9 +33,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Death's Door listening on http://{addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    serve(listener, state, shutdown_signal()).await?;
     Ok(())
 }
 

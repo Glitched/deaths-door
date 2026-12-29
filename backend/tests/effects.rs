@@ -3,7 +3,7 @@
 
 use deaths_door::effects::paired_sound;
 use deaths_door::lighting::LightingScene;
-use deaths_door::sound::{self, SoundName};
+use deaths_door::sound::SoundName;
 
 #[test]
 fn game_scenes_have_paired_sounds_and_utility_scenes_do_not() {
@@ -64,6 +64,7 @@ async fn a_new_trigger_resets_orphaned_fog() {
     assert_eq!(lighting.universe_snapshot()[FOG_CHANNEL], 0);
 }
 
+#[cfg(feature = "sound")]
 #[test]
 fn paired_sound_durations_are_readable_and_sane() {
     // Every paired sound's audio file must exist and decode, since its length
@@ -72,7 +73,7 @@ fn paired_sound_durations_are_readable_and_sane() {
         let Some(sound) = paired_sound(scene) else {
             continue;
         };
-        let duration = sound::duration(sound)
+        let duration = deaths_door::sound::duration(sound)
             .unwrap_or_else(|| panic!("could not read duration for {sound:?}"));
         assert!(
             duration.as_millis() >= 500,

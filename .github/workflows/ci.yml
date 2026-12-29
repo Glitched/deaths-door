@@ -36,3 +36,7 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      # As the tablet app embeds it.
+      - name: Lint and test without sound and lights
+        run: cargo clippy --all-targets --no-default-features -- -D warnings && cargo test --no-default-features
