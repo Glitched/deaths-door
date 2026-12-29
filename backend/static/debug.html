@@ -360,20 +360,24 @@
 
       // ---------- State view ----------
       function alignClass(a) { return a === "evil" ? "align-evil" : "align-good"; }
+      // Escape API-supplied text (e.g. player names) before it goes into innerHTML.
+      function esc(v) {
+        return String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+      }
       function renderState() {
         if (!state) return;
         const alive = state.living_player_count ?? 0;
         const total = (state.players || []).length;
         const t = state.timer || {};
         $("stateLine").innerHTML =
-          `<b>${state.script_name || "?"}</b> · ${state.phase === "day" ? `☀️ day ${state.day_number}` : `🌙 ${state.is_first_night ? "first night" : "night"}`} ` +
-          `· step <b>${state.current_night_step || "—"}</b> · <b>${alive}</b>/${total} alive ` +
+          `<b>${esc(state.script_name || "?")}</b> · ${state.phase === "day" ? `☀️ day ${state.day_number}` : `🌙 ${state.is_first_night ? "first night" : "night"}`} ` +
+          `· step <b>${esc(state.current_night_step || "—")}</b> · <b>${alive}</b>/${total} alive ` +
           `· ${state.execution_threshold ?? "?"} to execute · roles ${state.should_reveal_roles ? "revealed" : "hidden"} ` +
-          (state.vote_in_progress ? `· 🗳 <b>${state.vote_in_progress.player_name}</b>: ${state.vote_in_progress.voters.length} votes ` : "") +
-          (state.chopping_block ? `· 🪓 <b>${state.chopping_block.player_name}</b> on the block ` : "") +
-          ((state.deaths_to_announce || []).length ? `· 📣 to announce: <b>${state.deaths_to_announce.join(", ")}</b> ` : "") +
-          (state.winner ? `· 🏆 <b>${state.winner}</b> wins ` : state.game_over_hint ? `· ⚠️ ${state.game_over_hint} ` : "") +
-          (state.active_effect ? `· ✨ <b>${state.active_effect.scene}</b> playing ` : "") +
+          (state.vote_in_progress ? `· 🗳 <b>${esc(state.vote_in_progress.player_name)}</b>: ${state.vote_in_progress.voters.length} votes ` : "") +
+          (state.chopping_block ? `· 🪓 <b>${esc(state.chopping_block.player_name)}</b> on the block ` : "") +
+          ((state.deaths_to_announce || []).length ? `· 📣 to announce: <b>${esc(state.deaths_to_announce.join(", "))}</b> ` : "") +
+          (state.winner ? `· 🏆 <b>${esc(state.winner)}</b> wins ` : state.game_over_hint ? `· ⚠️ ${esc(state.game_over_hint)} ` : "") +
+          (state.active_effect ? `· ✨ <b>${esc(state.active_effect.scene)}</b> playing ` : "") +
           `· ⏱ ${t.seconds ?? "?"}s ${t.is_running ? "▶" : "⏸"}`;
         renderDayControls();
 
