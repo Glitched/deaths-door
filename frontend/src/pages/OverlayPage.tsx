@@ -3,14 +3,16 @@ import { TimerDisplay } from "@/components/timer/TimerDisplay";
 import { PlayerList } from "@/components/players/PlayerList";
 import { ChoppingBlockDisplay } from "@/components/players/ChoppingBlockDisplay";
 import { VoteTallyDisplay } from "@/components/players/VoteTallyDisplay";
+import { WinnerDisplay } from "@/components/players/WinnerDisplay";
 import { EffectOverlay } from "@/components/effects/EffectOverlay";
 import { useGameState } from "@/hooks/useGameState";
-import { isNightPhase } from "@/api/types";
+import { hideUnannouncedDeaths, isNightPhase } from "@/api/types";
 
 export function OverlayPage() {
   useEffect(() => { document.title = "Death's Door"; }, []);
   const { state: gameState, status } = useGameState();
   const night = gameState ? isNightPhase(gameState) : false;
+  const town = gameState ? hideUnannouncedDeaths(gameState) : null;
 
   return (
     <div className="min-h-screen bg-black relative">
@@ -19,7 +21,8 @@ export function OverlayPage() {
       )}
       <EffectOverlay effect={gameState?.active_effect ?? null} />
       <TimerDisplay timer={gameState?.timer ?? null} />
-      {gameState && !night && (
+      {gameState?.winner && <WinnerDisplay winner={gameState.winner} />}
+      {gameState && town && !night && !gameState.winner && (
         gameState.vote_in_progress ? (
           <VoteTallyDisplay
             vote={gameState.vote_in_progress}
@@ -44,9 +47,9 @@ export function OverlayPage() {
             >
               {gameState.tied_votes != null
                 ? `tied at ${gameState.tied_votes} · ${gameState.votes_to_take_block ?? gameState.tied_votes + 1} to beat`
-                : `${gameState.execution_threshold} to convict`}
+                : `${town.executionThreshold} to convict`}
             </div>
-            <PlayerList players={gameState.players} />
+            <PlayerList players={town.players} />
           </>
         )
       )}

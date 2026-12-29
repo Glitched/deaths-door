@@ -119,6 +119,14 @@ pub struct GameState {
     /// occupied block; cleared on day/night transitions and manual block changes.
     #[serde(default)]
     pub tied_votes: Option<u32>,
+    /// The player executed today, if any. There is one execution per day, so
+    /// this also closes nominations; cleared on day/night transitions.
+    #[serde(default)]
+    pub executed_today: Option<String>,
+    /// Players who died since the last dawn (by day or by night), for night
+    /// steps that only matter right after a death (e.g. the Ravenkeeper).
+    #[serde(default)]
+    pub recent_deaths: Vec<String>,
     /// Which team won ("good"/"evil"), once the storyteller has ended the game
     /// via `POST /game/end`. `None` while the game is running.
     #[serde(default)]
@@ -149,6 +157,8 @@ impl GameState {
             deaths_to_announce: Vec::new(),
             nominations_today: Vec::new(),
             tied_votes: None,
+            executed_today: None,
+            recent_deaths: Vec::new(),
             winner: None,
             version: 0,
         }
@@ -186,17 +196,35 @@ impl GameState {
             .any(|p| Self::normalize(&p.character_name) == normalized && p.is_alive)
     }
 
-    pub fn has_dead_character_named(&self, character_name: &str) -> bool {
+    /// Whether a player with this character died since the last dawn. Deaths
+    /// still awaiting announcement count too, so stepping back from Dawn into
+    /// the same night doesn't lose them.
+    pub fn has_recently_dead_character_named(&self, character_name: &str) -> bool {
         let normalized = Self::normalize(character_name);
-        self.players
-            .iter()
-            .any(|p| Self::normalize(&p.character_name) == normalized && !p.is_alive)
+        self.players.iter().any(|p| {
+            Self::normalize(&p.character_name) == normalized
+                && !p.is_alive
+                && (self.recent_deaths.contains(&p.name)
+                    || self.deaths_to_announce.contains(&p.name))
+        })
     }
 
     // --- Derived vote info ---
 
     pub fn living_player_count(&self) -> usize {
         self.players.iter().filter(|p| p.is_alive).count()
+    }
+
+    /// Living players who count toward the "two players left" ending, which
+    /// excludes travelers.
+    fn living_non_traveler_count(&self) -> usize {
+        let script = self.get_script();
+        self.players
+            .iter()
+            .filter(|p| {
+                p.is_alive && script.is_none_or(|s| s.get_traveler(&p.character_name).is_none())
+            })
+            .count()
     }
 
     /// Votes needed to execute (>= 50% of living players, rounded up).
@@ -264,7 +292,7 @@ impl GameState {
         }
         if demons.iter().all(|p| !p.is_alive) {
             Some("The demon is dead — good may have won (unless a Scarlet Woman inherits).".into())
-        } else if self.living_player_count() <= 2 {
+        } else if self.living_non_traveler_count() <= 2 {
             Some("Only two players live and the demon stands — evil may have won.".into())
         } else {
             None
@@ -289,7 +317,7 @@ impl GameState {
         let mut result = Vec::new();
         for step in steps {
             let show = step.always_show
-                || (step.show_when_dead && self.has_dead_character_named(&step.name))
+                || (step.show_when_dead && self.has_recently_dead_character_named(&step.name))
                 || self.has_living_character_named(&step.name);
             if show {
                 result.push(step.clone());

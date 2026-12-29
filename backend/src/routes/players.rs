@@ -395,7 +395,8 @@ pub struct RenamePlayerRequest {
     request_body = RenamePlayerRequest,
     responses(
         (status = 200, description = "Player renamed", body = PlayerOut),
-        (status = 404, description = "Player not found")
+        (status = 404, description = "Player not found"),
+        (status = 409, description = "Another player already has the new name")
     )
 )]
 async fn rename_player(
@@ -404,6 +405,12 @@ async fn rename_player(
 ) -> AppResult<Json<PlayerOut>> {
     let game = state.manager.get_state().await?;
     get_player_or_404(&game, &req.name)?;
+    if req.new_name != req.name && game.get_player(&req.new_name).is_some() {
+        return Err(AppError::conflict(format!(
+            "Player with name {} already exists.",
+            req.new_name
+        )));
+    }
 
     let new_state = state
         .manager

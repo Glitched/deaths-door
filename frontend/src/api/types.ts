@@ -53,6 +53,9 @@ export interface GameState {
   /** Votes a new nomination needs right now to take the block. */
   votes_to_take_block?: number;
   vote_in_progress?: VoteInProgress | null;
+  /** Night deaths the storyteller hasn't announced yet: secret until then. */
+  deaths_to_announce?: string[];
+  nominations_today?: { player_name: string }[];
   winner?: string | null;
   game_over_hint?: string | null;
   active_effect: ActiveEffect | null;
@@ -64,4 +67,31 @@ export function isNightPhase(state: GameState): boolean {
   if (state.phase) return state.phase === "night";
   const step = state.current_night_step;
   return step !== "Dawn" && step !== "";
+}
+
+/**
+ * The town as the room should see it: overnight deaths stay secret until the
+ * storyteller announces them. Once nominations are under way the deaths are
+ * treated as public, so a skipped announcement can't hide them all day.
+ */
+export function hideUnannouncedDeaths(state: GameState): {
+  players: PlayerOut[];
+  executionThreshold: number;
+} {
+  const secret = new Set(
+    state.nominations_today?.length || state.chopping_block
+      ? []
+      : state.deaths_to_announce,
+  );
+  if (secret.size === 0) {
+    return {
+      players: state.players,
+      executionThreshold: state.execution_threshold,
+    };
+  }
+  const players = state.players.map((p) =>
+    secret.has(p.name) ? { ...p, is_alive: true } : p,
+  );
+  const living = players.filter((p) => p.is_alive).length;
+  return { players, executionThreshold: Math.ceil(living / 2) };
 }

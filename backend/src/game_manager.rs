@@ -122,6 +122,7 @@ impl GameManager {
         let new_state = apply(&initial, &event);
         inner.store.append(&event)?;
         inner.state = Some(new_state.clone());
+        let _ = self.tx.send(new_state.clone());
         Ok(new_state)
     }
 
@@ -133,6 +134,7 @@ impl GameManager {
         }
         let state = replay(&events)?;
         inner.state = Some(state.clone());
+        let _ = self.tx.send(state.clone());
         Ok(state)
     }
 
@@ -151,6 +153,7 @@ impl GameManager {
         let events = inner.store.get_events(current.game_id, None)?;
         let state = replay(&events)?;
         inner.state = Some(state.clone());
+        let _ = self.tx.send(state.clone());
         Ok(state)
     }
 
@@ -167,6 +170,7 @@ impl GameManager {
         let events = inner.store.get_events(new_game_id, None)?;
         let state = replay(&events)?;
         inner.state = Some(state.clone());
+        let _ = self.tx.send(state.clone());
         Ok(state)
     }
 

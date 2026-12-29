@@ -31,14 +31,23 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             let mut next = state.clone();
             next.current_night_step = step.clone();
             // The phase follows the bookmark ("Dawn" is the day marker), so
-            // clients driving raw steps keep the phase coherent. The chopping
-            // block only exists during the day; entering night resolves it.
+            // clients driving raw steps get the same day cycle as
+            // `DayBegan`/`NightBegan`.
             if step.as_str() == "Dawn" {
-                next.phase = Phase::Day;
-            } else {
+                if !state.is_day() {
+                    enter_day(&mut next);
+                }
+            } else if state.is_day() && step.as_str() != "Dusk" && day_is_untouched(state) {
+                // Stepping back from Dawn to an earlier step before anything
+                // happened is a correction: resume the same night.
                 next.phase = Phase::Night;
-                next.chopping_block = None;
+                next.day_number = next.day_number.saturating_sub(1);
                 next.tied_votes = None;
+            } else {
+                if state.is_day() {
+                    next.is_first_night = false;
+                }
+                enter_night(&mut next);
             }
             next.version += 1;
             next
@@ -48,9 +57,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             let mut next = state.clone();
             next.is_first_night = *is_first_night;
             next.current_night_step = "Dusk".to_string();
-            next.phase = Phase::Night;
-            next.chopping_block = None;
-            next.tied_votes = None;
+            enter_night(&mut next);
             next.version += 1;
             next
         }
@@ -121,10 +128,18 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             let mut next = state.clone();
             if let Some(idx) = next.players.iter().position(|p| &p.name == player_name) {
                 let removed = next.players.remove(idx);
-                next.included_role_names.push(removed.character_name);
+                // Travelers are chosen directly, never drawn from the pool, so
+                // they don't go back into it either.
+                let is_traveler = state
+                    .get_script()
+                    .is_some_and(|s| s.get_traveler(&removed.character_name).is_some());
+                if !is_traveler {
+                    next.included_role_names.push(removed.character_name);
+                }
             }
             clear_chopping_block_for(&mut next, player_name);
             next.deaths_to_announce.retain(|n| n != player_name);
+            next.recent_deaths.retain(|n| n != player_name);
             next.version += 1;
             next
         }
@@ -136,7 +151,12 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                     block.player_name = new_name.clone();
                 }
             }
-            for name in next.deaths_to_announce.iter_mut() {
+            for name in next
+                .deaths_to_announce
+                .iter_mut()
+                .chain(next.recent_deaths.iter_mut())
+                .chain(next.executed_today.iter_mut())
+            {
                 if name == old_name {
                     *name = new_name.clone();
                 }
@@ -176,7 +196,8 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             is_alive,
             cleared_effects,
         } => {
-            let player_exists = state.get_player(player_name).is_some();
+            // Re-marking a dead player dead is not a new death.
+            let died = !*is_alive && state.get_player(player_name).is_some_and(|p| p.is_alive);
             let mut next = state.replace_player(player_name, |p| p.is_alive = *is_alive);
             // Apply cascading effect removals.
             for (target_name, effect) in cleared_effects {
@@ -189,15 +210,16 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                 clear_chopping_block_for(&mut next, player_name);
                 // Night deaths are secret until announced at dawn (day deaths
                 // are public as they happen).
-                if player_exists
-                    && next.phase == Phase::Night
-                    && !next.deaths_to_announce.iter().any(|n| n == player_name)
-                {
-                    next.deaths_to_announce.push(player_name.clone());
+                if died {
+                    next.recent_deaths.push(player_name.clone());
+                    if next.phase == Phase::Night {
+                        next.deaths_to_announce.push(player_name.clone());
+                    }
                 }
             } else {
                 // A revived player has no death to announce.
                 next.deaths_to_announce.retain(|n| n != player_name);
+                next.recent_deaths.retain(|n| n != player_name);
             }
             next.version += 1;
             next
@@ -275,24 +297,19 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
 
         EventPayload::DayBegan => {
             let mut next = state.clone();
-            next.phase = Phase::Day;
             next.current_night_step = "Dawn".to_string();
-            next.day_number += 1;
-            next.tied_votes = None;
+            enter_day(&mut next);
             next.version += 1;
             next
         }
 
         EventPayload::NightBegan => {
             let mut next = state.clone();
-            next.phase = Phase::Night;
             next.current_night_step = "Dusk".to_string();
             // The first night is the one the game starts in; a night begun
             // after any day is a later night.
             next.is_first_night = next.day_number == 0;
-            next.chopping_block = None;
-            next.tied_votes = None;
-            next.nominations_today.clear();
+            enter_night(&mut next);
             next.version += 1;
             next
         }
@@ -333,7 +350,12 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             player_name,
             cleared_effects,
         } => {
+            let was_alive = state.get_player(player_name).is_some_and(|p| p.is_alive);
             let mut next = state.replace_player(player_name, |p| p.is_alive = false);
+            next.executed_today = Some(player_name.clone());
+            if was_alive {
+                next.recent_deaths.push(player_name.clone());
+            }
             for (target_name, effect) in cleared_effects {
                 next = next.replace_player(target_name, |p| {
                     p.status_effects.retain(|e| e != effect);
@@ -353,6 +375,38 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             next
         }
     }
+}
+
+/// Enter a new day: count it and start its records fresh.
+fn enter_day(state: &mut GameState) {
+    state.phase = Phase::Day;
+    state.day_number += 1;
+    state.tied_votes = None;
+    state.nominations_today.clear();
+    state.executed_today = None;
+    state.recent_deaths.clear();
+}
+
+/// Enter the night (or stay in it), resolving everything that only exists
+/// during the day.
+fn enter_night(state: &mut GameState) {
+    if state.is_day() {
+        // The town has lived through the day; anything still queued from the
+        // previous night is no longer news.
+        state.deaths_to_announce.clear();
+    }
+    state.phase = Phase::Night;
+    state.chopping_block = None;
+    state.tied_votes = None;
+    state.nominations_today.clear();
+    state.executed_today = None;
+}
+
+/// Whether nothing has been put to the town yet today.
+fn day_is_untouched(state: &GameState) -> bool {
+    state.nominations_today.is_empty()
+        && state.chopping_block.is_none()
+        && state.executed_today.is_none()
 }
 
 /// Apply a confirmed nomination's vote count to the chopping block.

@@ -1404,3 +1404,115 @@ fn store_most_recent_game_id_follows_insertion_order() {
 
     assert_eq!(store.get_most_recent_game_id().unwrap(), Some(newer));
 }
+
+// --- Day cycle regressions ---
+
+fn step(state: &GameState, name: &str) -> GameState {
+    apply(
+        state,
+        &evt(
+            state,
+            EventPayload::NightStepSet {
+                step: name.to_string(),
+            },
+        ),
+    )
+}
+
+fn nominate(state: &GameState, name: &str) -> GameState {
+    apply(
+        state,
+        &evt(
+            state,
+            EventPayload::NominationRecorded {
+                player_name: name.to_string(),
+                voters: vec![],
+                votes: 0,
+            },
+        ),
+    )
+}
+
+#[test]
+fn step_bookmark_drives_the_same_day_cycle_as_the_day_events() {
+    let state = game_with_roles(&["Imp"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+
+    let day1 = nominate(&step(&state, "Dawn"), "Alice");
+    assert_eq!(day1.day_number, 1);
+    assert!(day1.was_nominated_today("Alice"));
+    // Re-bookmarking Dawn doesn't start another day.
+    let day1 = step(&day1, "Dawn");
+    assert_eq!(day1.day_number, 1);
+    assert!(day1.was_nominated_today("Alice"));
+
+    let night2 = step(&day1, "Dusk");
+    assert!(!night2.is_first_night);
+    let day2 = step(&night2, "Dawn");
+    assert_eq!(day2.day_number, 2);
+    assert!(!day2.was_nominated_today("Alice"));
+}
+
+#[test]
+fn stepping_back_from_dawn_resumes_the_same_night() {
+    let state = game_with_roles(&["Imp", "Chef"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+    let state = add_player(&state, "Bob", "Chef", "good");
+    let state = set_alive(&state, "Bob", false);
+
+    let back = step(&step(&state, "Dawn"), "Chef");
+    assert_eq!(back.phase, Phase::Night);
+    assert_eq!(back.day_number, 0);
+    assert!(back.is_first_night);
+    assert_eq!(back.deaths_to_announce, vec!["Bob"]);
+
+    // Once the day is under way, leaving it is a new night.
+    let night = step(&nominate(&step(&state, "Dawn"), "Alice"), "Imp");
+    assert_eq!(night.day_number, 1);
+    assert!(!night.is_first_night);
+    assert!(night.deaths_to_announce.is_empty());
+}
+
+#[test]
+fn marking_a_dead_player_dead_again_is_not_a_new_death() {
+    let state = game_with_roles(&["Imp"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+    let state = set_alive(&step(&state, "Dawn"), "Alice", false);
+    let night = set_alive(&step(&state, "Dusk"), "Alice", false);
+    assert!(night.deaths_to_announce.is_empty());
+}
+
+#[test]
+fn on_death_night_steps_only_show_right_after_the_death() {
+    let has_step = |s: &GameState| s.get_night_steps().iter().any(|n| n.name == "Ravenkeeper");
+    let state = game_with_roles(&["Ravenkeeper"]);
+    let state = add_player(&state, "Rae", "Ravenkeeper", "good");
+    let night2 = step(&step(&state, "Dawn"), "Dusk");
+    let died = set_alive(&night2, "Rae", false);
+    assert!(has_step(&died));
+    let night3 = step(&step(&died, "Dawn"), "Dusk");
+    assert!(!has_step(&night3));
+}
+
+#[test]
+fn travelers_do_not_count_toward_the_two_player_ending() {
+    let state = game_with_roles(&["Imp", "Chef"]);
+    let state = add_player(&state, "Alice", "Imp", "evil");
+    let state = add_player(&state, "Bob", "Chef", "good");
+    let state = apply(
+        &state,
+        &evt(
+            &state,
+            EventPayload::TravelerAdded {
+                player_name: "Tess".to_string(),
+                traveler_name: "Thief".to_string(),
+                alignment: "good".to_string(),
+            },
+        ),
+    );
+    assert_eq!(state.living_player_count(), 3);
+    assert!(state
+        .game_over_hint()
+        .unwrap()
+        .contains("evil may have won"));
+}

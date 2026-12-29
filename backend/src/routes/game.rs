@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::alignment::Alignment;
 use crate::app::{AppError, AppJson, AppResult, AppState};
+use crate::apply::apply;
 use crate::character::CharacterOut;
 use crate::effects::ActiveEffect;
 use crate::events::{describe_event, EventPayload};
@@ -107,6 +108,9 @@ pub struct GameStateBase {
     /// now: the execution threshold, raised above any current block votes or
     /// standing tie. Matching the standing count exactly (re-)ties instead.
     pub votes_to_take_block: u32,
+    /// The player executed today, if any. Nominations are closed once set;
+    /// cleared when the day ends.
+    pub executed_today: Option<String>,
     /// Which team won, once the storyteller ended the game via `POST /game/end`.
     pub winner: Option<Alignment>,
     /// A heads-up that the game may be over (demon dead, or two players left
@@ -148,6 +152,7 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
         eligible_voters: state.eligible_voters(),
         tied_votes: state.tied_votes,
         votes_to_take_block: state.votes_to_take_block(),
+        executed_today: state.executed_today.clone(),
         winner: state
             .winner
             .as_deref()
@@ -459,8 +464,8 @@ async fn set_demon_bluffs(
 
 #[derive(Deserialize, ToSchema)]
 pub struct SetChoppingBlockRequest {
-    /// Name of the player to put on the chopping block. Must be a living player
-    /// in the current game.
+    /// Name of the player to put on the chopping block. Must be a player in
+    /// the current game (dead players may be nominated too).
     #[schema(example = "Alice")]
     pub player_name: String,
     /// Vote count that put the player on the block. Optional — record it if you
@@ -479,7 +484,7 @@ pub struct SetChoppingBlockRequest {
     request_body = SetChoppingBlockRequest,
     responses(
         (status = 200, description = "Chopping block set; full game state returned", body = GameStateResponse),
-        (status = 400, description = "Player is dead"),
+        (status = 400, description = "Someone was already executed today"),
         (status = 404, description = "Player not found")
     )
 )]
@@ -491,10 +496,9 @@ async fn set_chopping_block(
     let player = game
         .get_player(&req.player_name)
         .ok_or_else(|| AppError::not_found(format!("Player not found: {}", req.player_name)))?;
-    if !player.is_alive {
+    if let Some(executed) = &game.executed_today {
         return Err(AppError::bad_request(format!(
-            "{} is dead and cannot be executed",
-            player.name
+            "{executed} was already executed today"
         )));
     }
     state
@@ -580,6 +584,7 @@ async fn end_game(
 
 /// The game as a Markdown story, built from the event log: sections per day
 /// and night, one line per event, and the winner if the game has ended.
+/// Bookkeeping (role pool, step bookmarks, reveal toggles) is left out.
 /// Ready to paste into the group chat.
 #[utoipa::path(
     get, path = "/game/journal", tag = "Game",
@@ -601,16 +606,27 @@ async fn get_game_journal(
 
     let mut journal = format!("# Blood on the Clocktower: {script}{date}\n");
     journal.push_str("\n## Setup & first night\n");
-    let mut day_count = 0u32;
+    // Follow the replayed phase rather than specific events, so games driven by
+    // the raw night-step bookmark get their sections too.
+    let mut current = GameState::initial(game.game_id, "");
     for event in &events {
+        let next = apply(&current, event);
+        if next.phase != current.phase {
+            journal.push_str(&match next.phase {
+                Phase::Day => format!("\n## Day {}\n", next.day_number),
+                Phase::Night => format!("\n## Night {}\n", next.day_number + 1),
+            });
+        }
+        current = next;
         match &event.payload {
-            EventPayload::DayBegan => {
-                day_count += 1;
-                journal.push_str(&format!("\n## Day {day_count}\n"));
-            }
-            EventPayload::NightBegan => {
-                journal.push_str(&format!("\n## Night {}\n", day_count + 1));
-            }
+            EventPayload::DayBegan
+            | EventPayload::NightBegan
+            | EventPayload::NightStepSet { .. }
+            | EventPayload::FirstNightSet { .. }
+            | EventPayload::RoleVisibilitySet { .. }
+            | EventPayload::RoleIncluded { .. }
+            | EventPayload::RolesIncluded { .. }
+            | EventPayload::RoleRemoved { .. } => {}
             EventPayload::GameEnded { .. } => {
                 journal.push_str(&format!("\n**{}**\n", describe_event(&event.payload)));
             }

@@ -157,3 +157,26 @@ async fn dispatch_broadcasts_the_new_state_to_subscribers() {
     let broadcast = rx.recv().await.unwrap();
     assert_eq!(broadcast, dispatched);
 }
+
+/// Undoing or switching games must reach the overlay, not just dispatches.
+#[tokio::test]
+async fn switching_timelines_broadcasts_the_new_state() {
+    let m = manager();
+    let mut rx = m.subscribe();
+    let created = m.create_game("trouble_brewing").await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), created);
+
+    m.dispatch(EventPayload::RoleIncluded {
+        name: "Imp".to_string(),
+    })
+    .await
+    .unwrap();
+    rx.recv().await.unwrap();
+
+    let rewound = m.rewind(1).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), rewound);
+    let forked = m.fork(1).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), forked);
+    let loaded = m.load_game(created.game_id).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), loaded);
+}

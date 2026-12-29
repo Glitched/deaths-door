@@ -146,7 +146,7 @@ async fn chopping_block_set_clear_and_validation() {
     let (status, _) = post(&app, "/game/chopping_block/clear", json!({})).await;
     assert_eq!(status, StatusCode::OK);
 
-    // A dead player can't be put on the block.
+    // Dead players may be nominated too, so they can go on the block.
     post(
         &app,
         "/players/set_alive",
@@ -159,7 +159,7 @@ async fn chopping_block_set_clear_and_validation() {
         json!({ "player_name": "Bob" }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -894,7 +894,7 @@ async fn nomination_votes_resolve_the_chopping_block() {
     assert_eq!(body["outcome"], "on_the_block");
     assert_eq!(body["chopping_block"]["player_name"], "Erin");
 
-    // Validation: repeat nominee, dead nominee, unknowns, duplicate voter.
+    // Validation: repeat nominee, unknowns, duplicate voter.
     let (status, _) = post(
         &app,
         "/game/nominations",
@@ -902,13 +902,6 @@ async fn nomination_votes_resolve_the_chopping_block() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST); // already nominated today
-    let (status, _) = post(
-        &app,
-        "/game/nominations",
-        json!({ "player_name": "Dave", "voters": ["Alice"] }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST); // dead nominee
     let (status, _) = post(
         &app,
         "/game/nominations",
@@ -1102,14 +1095,9 @@ async fn live_vote_tally_lifecycle() {
 
     // A confirm that fails validation keeps the tally up for fixing.
     post_ok(&app, "/game/vote/start", json!({ "player_name": "Carol" })).await;
-    post_ok(
-        &app,
-        "/players/set_alive",
-        json!({ "name": "Carol", "is_alive": false }),
-    )
-    .await;
+    post_ok(&app, "/players/remove", json!({ "name": "Carol" })).await;
     let (status, _) = post(&app, "/game/vote/confirm", json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST); // nominee died mid-tally
+    assert_eq!(status, StatusCode::NOT_FOUND); // nominee left mid-tally
     let state = get_ok(&app, "/game/state").await;
     assert_eq!(state["vote_in_progress"]["player_name"], "Carol");
 
@@ -1616,4 +1604,102 @@ async fn remove_role_is_case_insensitive_and_removes_one_copy() {
 
     let (status, _) = post(&app, "/characters/remove", json!({ "name": "Imp" })).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_execution_closes_the_day_and_dead_players_can_be_nominated() {
+    let app = test_app();
+    game_with_players(
+        &app,
+        &[("Alice", "Imp"), ("Bob", "Chef"), ("Carol", "Empath")],
+    )
+    .await;
+    post_ok(
+        &app,
+        "/players/set_alive",
+        json!({ "name": "Bob", "is_alive": false }),
+    )
+    .await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+
+    let body = post_ok(
+        &app,
+        "/game/nominations",
+        json!({ "player_name": "Bob", "voters": ["Alice"] }),
+    )
+    .await;
+    assert_eq!(body["outcome"], "on_the_block");
+    let body = post_ok(&app, "/game/day/end", json!({})).await;
+    assert_eq!(body["executed"], "Bob");
+    assert_eq!(body["executed_today"], "Bob");
+
+    // One execution per day: every way onto the block is closed.
+    for (uri, req) in [
+        (
+            "/game/nominations",
+            json!({ "player_name": "Carol", "voters": [] }),
+        ),
+        ("/game/vote/start", json!({ "player_name": "Carol" })),
+        ("/game/chopping_block", json!({ "player_name": "Carol" })),
+    ] {
+        let (status, _) = post(&app, uri, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    // The next day opens them again.
+    let state = post_ok(&app, "/game/night/begin", json!({})).await;
+    assert_eq!(state["executed_today"], json!(null));
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/vote/start", json!({ "player_name": "Carol" })).await;
+}
+
+#[tokio::test]
+async fn rename_rejects_a_name_already_in_use() {
+    let app = test_app();
+    game_with_players(&app, &[("Alice", "Imp"), ("Bob", "Chef")]).await;
+    let (status, _) = post(
+        &app,
+        "/players/rename",
+        json!({ "name": "Alice", "new_name": "Bob" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Renaming to the same name is harmless.
+    post_ok(
+        &app,
+        "/players/rename",
+        json!({ "name": "Alice", "new_name": "Alice" }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn removing_a_traveler_leaves_the_pool_usable() {
+    let app = test_app();
+    new_game(&app).await;
+    post_ok(
+        &app,
+        "/players/add_traveler",
+        json!({ "name": "Tess", "traveler": "Thief" }),
+    )
+    .await;
+    post_ok(&app, "/players/remove", json!({ "name": "Tess" })).await;
+    let alice = add_player_with_role(&app, "Alice", "Imp").await;
+    assert_eq!(alice["character"]["name"], "Imp");
+}
+
+#[tokio::test]
+async fn journal_follows_the_step_bookmark_and_skips_bookkeeping() {
+    let app = test_app();
+    game_with_players(&app, &[("Alice", "Imp"), ("Bob", "Chef")]).await;
+    for step in ["Imp", "Dawn", "Dusk", "Dawn"] {
+        post_ok(&app, "/game/night/phase/step", json!({ "step": step })).await;
+    }
+    let (_, journal) = get_text(&app, "/game/journal").await;
+    for heading in ["## Day 1", "## Night 2", "## Day 2"] {
+        assert_eq!(journal.matches(heading).count(), 1, "{heading}: {journal}");
+    }
+    for noise in ["Night step set", "Added Imp to role pool"] {
+        assert!(!journal.contains(noise), "{journal}");
+    }
 }

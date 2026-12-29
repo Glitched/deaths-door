@@ -133,21 +133,20 @@ async fn announce_death(
 
 // --- Nominations ---
 
-/// Check that a nominee is valid right now: daytime, exists, alive, and not
-/// yet nominated today.
+/// Check that a nominee is valid right now: daytime, nobody executed yet,
+/// exists, and not yet nominated today. Dead players may be nominated.
 fn validate_nominee(game: &GameState, player_name: &str) -> AppResult<()> {
     if !game.is_day() {
         return Err(AppError::bad_request("Nominations happen during the day"));
     }
+    if let Some(executed) = &game.executed_today {
+        return Err(AppError::bad_request(format!(
+            "Nominations are closed: {executed} was already executed today"
+        )));
+    }
     let nominee = game
         .get_player(player_name)
         .ok_or_else(|| AppError::not_found(format!("Player not found: {player_name}")))?;
-    if !nominee.is_alive {
-        return Err(AppError::bad_request(format!(
-            "{} is dead and cannot be nominated",
-            nominee.name
-        )));
-    }
     if game.was_nominated_today(player_name) {
         return Err(AppError::bad_request(format!(
             "{} has already been nominated today",
@@ -215,7 +214,7 @@ async fn resolve_nomination(
 
 #[derive(Deserialize, ToSchema)]
 pub struct NominationRequest {
-    /// The nominated player. Must be alive and not yet nominated today.
+    /// The nominated player. Must not have been nominated yet today.
     #[schema(example = "Alice")]
     pub player_name: String,
     /// Every player who voted. Each must be in `eligible_voters`; dead voters
@@ -249,7 +248,7 @@ pub struct NominationResponse {
     request_body = NominationRequest,
     responses(
         (status = 200, description = "Vote resolved; outcome plus full game state", body = NominationResponse),
-        (status = 400, description = "Not daytime, nominee dead or already nominated, or a voter is ineligible/duplicated"),
+        (status = 400, description = "Not daytime, someone was already executed today, nominee already nominated, or a voter is ineligible/duplicated"),
         (status = 404, description = "Nominee or voter not found")
     )
 )]
@@ -277,7 +276,7 @@ async fn record_nomination(
 
 #[derive(Deserialize, ToSchema)]
 pub struct StartVoteRequest {
-    /// The nominated player. Must be alive and not yet nominated today.
+    /// The nominated player. Must not have been nominated yet today.
     #[schema(example = "Alice")]
     pub player_name: String,
 }
@@ -293,7 +292,7 @@ pub struct StartVoteRequest {
     request_body = StartVoteRequest,
     responses(
         (status = 200, description = "Tally started; full game state returned", body = GameStateResponse),
-        (status = 400, description = "Not daytime, nominee dead, or already nominated today"),
+        (status = 400, description = "Not daytime, someone was already executed today, or nominee already nominated"),
         (status = 404, description = "Nominee not found")
     )
 )]
@@ -410,8 +409,8 @@ pub struct EndDayResponse {
 
 /// End the day: whoever is on the chopping block is executed.
 ///
-/// Safe to call with an empty block (nobody is executed). The game stays in
-/// day mode for last words — press `POST /game/night/begin` to move on.
+/// Safe to call with an empty block (nobody is executed). An execution closes
+/// nominations for the day. The game stays in day mode for last words — press `POST /game/night/begin` to move on.
 #[utoipa::path(
     post, path = "/game/day/end", tag = "Game",
     responses(
