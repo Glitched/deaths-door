@@ -1,8 +1,8 @@
 //! SQLite-backed event store for game event persistence.
 //!
-//! Schema matches the Python implementation exactly (same table, columns, and
-//! JSON payload shape), so a database written by either backend is readable by
-//! the other.
+//! The `events` table matches the Python implementation exactly (same columns
+//! and JSON payload shape). Events taken back by a rewind move to
+//! `undone_events`, so going back never loses anything.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -22,7 +22,28 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE(game_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_events_game_id ON events(game_id);
+CREATE TABLE IF NOT EXISTS undone_events (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    undone_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_undone_parent ON undone_events(game_id, parent_id);
 ";
+
+/// Events taken back together by one rewind.
+#[derive(Debug, Clone)]
+pub struct UndoneBranch {
+    pub id: Uuid,
+    pub undone_at: DateTime<Utc>,
+    /// In order; the first one follows the event the game was rewound to.
+    pub events: Vec<GameEvent>,
+}
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -129,6 +150,15 @@ impl EventStore {
         Ok(id.map(|s| Uuid::parse_str(&s)).transpose()?)
     }
 
+    /// Every game, most recently played first.
+    pub fn get_games_by_recency(&self) -> StoreResult<Vec<Uuid>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT game_id FROM events GROUP BY game_id ORDER BY MAX(rowid) DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(Uuid::parse_str(&row?)?)).collect()
+    }
+
     /// All distinct game IDs in the store, ordered by their string form.
     pub fn get_all_game_ids(&self) -> StoreResult<Vec<Uuid>> {
         let mut stmt = self
@@ -143,13 +173,77 @@ impl EventStore {
         Ok(ids)
     }
 
-    /// Delete events after a sequence number. Returns count deleted.
-    pub fn delete_after_sequence(&self, game_id: Uuid, after_sequence: i64) -> StoreResult<usize> {
-        let count = self.conn.execute(
-            "DELETE FROM events WHERE game_id = ?1 AND sequence > ?2",
-            params![game_id.to_string(), after_sequence],
+    /// Take back the events after a sequence number, keeping them as a branch
+    /// that [`Self::redo`] can restore. Returns how many there were.
+    pub fn undo_after_sequence(&self, game_id: Uuid, after_sequence: i64) -> StoreResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let game = game_id.to_string();
+        tx.execute(
+            "INSERT INTO undone_events \
+                 SELECT id, game_id, sequence, timestamp, event_type, payload, ?3, \
+                     (SELECT id FROM events WHERE game_id = ?1 AND sequence = ?2), ?4 \
+                 FROM events WHERE game_id = ?1 AND sequence > ?2 ORDER BY sequence",
+            params![
+                game,
+                after_sequence,
+                Uuid::new_v4().to_string(),
+                Utc::now().to_rfc3339()
+            ],
         )?;
+        let count = tx.execute(
+            "DELETE FROM events WHERE game_id = ?1 AND sequence > ?2",
+            params![game, after_sequence],
+        )?;
+        tx.commit()?;
         Ok(count)
+    }
+
+    /// The branches taken back from right after `parent`, latest first.
+    pub fn get_undone(&self, game_id: Uuid, parent: Uuid) -> StoreResult<Vec<UndoneBranch>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, game_id, sequence, timestamp, payload, branch_id, undone_at \
+                 FROM undone_events WHERE game_id = ?1 AND parent_id = ?2 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![game_id.to_string(), parent.to_string()], |row| {
+            let event: RawRow = (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            );
+            Ok((event, row.get::<_, String>(5)?, row.get::<_, String>(6)?))
+        })?;
+        let mut branches: Vec<UndoneBranch> = Vec::new();
+        for row in rows {
+            let (event, branch_id, undone_at) = row?;
+            let id = Uuid::parse_str(&branch_id)?;
+            let event = row_to_event(event)?;
+            match branches.last_mut().filter(|b| b.id == id) {
+                Some(branch) => branch.events.push(event),
+                None => branches.push(UndoneBranch {
+                    id,
+                    undone_at: parse_time(&undone_at),
+                    events: vec![event],
+                }),
+            }
+        }
+        branches.reverse();
+        Ok(branches)
+    }
+
+    /// Put a branch's events back at the end of its game.
+    pub fn redo(&self, branch: &UndoneBranch) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for event in &branch.events {
+            self.append(event)?;
+        }
+        tx.execute(
+            "DELETE FROM undone_events WHERE branch_id = ?1",
+            params![branch.id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Create a new game by copying events up to a certain point.
@@ -185,19 +279,22 @@ fn configure(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+fn parse_time(text: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
 /// A raw `events` row: (id, game_id, sequence, timestamp, payload).
 type RawRow = (String, String, i64, String, String);
 
 fn row_to_event((id, game_id, sequence, timestamp, payload): RawRow) -> StoreResult<GameEvent> {
     let payload: EventPayload = serde_json::from_str(&payload)?;
-    let ts = DateTime::parse_from_rfc3339(&timestamp)
-        .map(|t| t.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
     Ok(GameEvent {
         id: Uuid::parse_str(&id)?,
         game_id: Uuid::parse_str(&game_id)?,
         sequence,
-        timestamp: ts,
+        timestamp: parse_time(&timestamp),
         payload,
     })
 }

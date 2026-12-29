@@ -23,7 +23,7 @@ export function VoteTallyDisplay({
   tiedVotes,
   votesToTakeBlock,
 }: VoteTallyDisplayProps) {
-  const count = vote.voters.length;
+  const count = vote.votes ?? vote.voters.length;
   const exileTarget = vote.is_exile ? exileThreshold : undefined;
   // The standing count to beat: the current block's votes, or the count a
   // previous tie locked in for the day.

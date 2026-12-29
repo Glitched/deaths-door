@@ -3,11 +3,13 @@
 //! Events name players as they were called at the time; names are resolved to
 //! IDs against the state each event applies to.
 
+use crate::character_type::CharacterType;
 use crate::error::GameError;
 use crate::events::{ClearedEffect, EventPayload, GameEvent};
 use crate::game_state::{
     normalize, BeforeDawn, BlockRecord, ExecutionRecord, ExecutionResult, ExileRecord, GameState,
-    JudgeRuling, NominationOutcome, NominationRecord, Phase, PlayerState, StepTransition,
+    JudgeRuling, NominationOutcome, NominationRecord, Phase, PlayerState, ShownRecord,
+    StepTransition,
 };
 use crate::status_effect::{PlayerId, StatusEffect, IS_THE_LUNATIC};
 
@@ -142,7 +144,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                 } else {
                     next.day
                         .former_characters
-                        .push(player.character_name.clone());
+                        .push((player.id, player.character_name.clone()));
                 }
             }
             next.update_player(player_name, |p| {
@@ -313,6 +315,17 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                     | NominationOutcome::Exiled
                     | NominationOutcome::ExileFailed => {}
                 }
+                next.day.demon_voters.extend(
+                    ids(state, voters)
+                        .into_iter()
+                        .filter(|id| state.is_true_category(*id, CharacterType::Demon)),
+                );
+                next.day.minion_nominators.extend(
+                    nominator
+                        .as_ref()
+                        .and_then(|n| state.player_id(n))
+                        .filter(|id| state.is_true_category(*id, CharacterType::Minion)),
+                );
                 next.nominations.push(NominationRecord {
                     player,
                     nominator: nominator.as_ref().and_then(|n| state.player_id(n)),
@@ -372,9 +385,21 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             next.clear_block();
         }
 
+        EventPayload::InfoShown {
+            step,
+            players,
+            shown,
+        } => next.shown.push(ShownRecord {
+            night: state.night_number(),
+            step: step.clone(),
+            players: ids(state, players),
+            shown: shown.clone(),
+        }),
+
         EventPayload::GameEnded { winner } => next.winner = Some(winner.clone()),
     }
     next.version = state.version + 1;
+    next.last_event = event.id;
     next
 }
 
@@ -436,6 +461,8 @@ impl GameState {
         }
         if seemed_alive && can_be_secret && self.phase == Phase::Night {
             self.unannounced.push(id);
+        } else if seemed_alive {
+            self.day.learned_deaths.push(id);
         }
         // Their block resolves with the death.
         if self.block.as_ref().is_some_and(|b| b.player == id) {
@@ -489,6 +516,7 @@ impl GameState {
             day: std::mem::take(&mut self.day),
             expired,
         });
+        self.day.learned_deaths = self.unannounced.clone();
     }
 
     /// Undo a dawn that was called too early.

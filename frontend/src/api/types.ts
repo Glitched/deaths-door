@@ -39,6 +39,8 @@ export interface VoteInProgress {
   /** The nominee is a traveler: a call for exile, not an execution vote. */
   is_exile?: boolean;
   voters: string[];
+  /** What their votes count for (a Bureaucrat's or Thief's pick isn't one). */
+  votes?: number;
 }
 
 export interface GameState {

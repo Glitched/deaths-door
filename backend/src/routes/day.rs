@@ -16,7 +16,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::app::{AppError, AppJson, AppResult, AppState};
+use crate::app::{AppError, AppJson, AppResult, AppState, ErrorCode};
 use crate::events::EventPayload;
 use crate::game_state::{ExecutionResult, GameState, JudgeRuling, NominationOutcome};
 use crate::lighting::LightingScene;
@@ -31,6 +31,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(record_nomination))
         .routes(routes!(start_vote))
         .routes(routes!(set_vote_voters))
+        .routes(routes!(set_vote_voter))
         .routes(routes!(cancel_vote))
         .routes(routes!(confirm_vote))
         .routes(routes!(end_day))
@@ -58,7 +59,9 @@ async fn begin_day(State(state): State<AppState>) -> AppResult<Json<GameStateRes
         .manager
         .execute(|game| {
             if game.is_day() {
-                return Err(AppError::bad_request("It is already daytime"));
+                return Err(
+                    AppError::bad_request("It is already daytime").code(ErrorCode::WrongPhase)
+                );
             }
             state.vote.clear_silent();
             Ok(Some(EventPayload::DayBegan {
@@ -88,7 +91,9 @@ async fn begin_night(State(state): State<AppState>) -> AppResult<Json<GameStateR
         .manager
         .execute(|game| {
             if !game.is_day() {
-                return Err(AppError::bad_request("It is already night"));
+                return Err(
+                    AppError::bad_request("It is already night").code(ErrorCode::WrongPhase)
+                );
             }
             state.vote.clear_silent();
             Ok(Some(EventPayload::NightBegan {
@@ -128,13 +133,15 @@ async fn announce_death(
         .manager
         .execute(|game| {
             if !game.is_day() {
-                return Err(AppError::bad_request("Deaths are announced during the day"));
+                return Err(AppError::bad_request("Deaths are announced during the day")
+                    .code(ErrorCode::WrongPhase));
             }
             if !game.deaths_to_announce().contains(&req.player_name) {
                 return Err(AppError::not_found(format!(
                     "{} is not awaiting announcement",
                     req.player_name
-                )));
+                ))
+                .code(ErrorCode::NotAwaitingAnnouncement));
             }
             Ok(Some(EventPayload::DeathAnnounced {
                 player_name: req.player_name.clone(),
@@ -157,14 +164,17 @@ fn validate_nomination(
     nominator: Option<&str>,
 ) -> AppResult<bool> {
     if !game.is_day() {
-        return Err(AppError::bad_request("Nominations happen during the day"));
+        return Err(
+            AppError::bad_request("Nominations happen during the day").code(ErrorCode::WrongPhase)
+        );
     }
     let nominee = game
         .get_player(player_name)
-        .ok_or_else(|| AppError::not_found(format!("Player not found: {player_name}")))?;
+        .ok_or_else(|| AppError::player_not_found(player_name))?;
     if let Some(name) = nominator {
         if game.get_player(name).is_none() {
-            return Err(AppError::not_found(format!("Nominator not found: {name}")));
+            return Err(AppError::not_found(format!("Nominator not found: {name}"))
+                .code(ErrorCode::PlayerNotFound));
         }
     }
 
@@ -178,7 +188,8 @@ fn validate_nomination(
         {
             return Err(AppError::bad_request(format!(
                 "{player_name}'s exile has already been called for today"
-            )));
+            ))
+            .code(ErrorCode::AlreadyNominated));
         }
         return Ok(true);
     }
@@ -187,30 +198,35 @@ fn validate_nomination(
         return Err(AppError::bad_request(format!(
             "Nominations are closed: the Judge forced {}'s execution",
             block.player_name
-        )));
+        ))
+        .code(ErrorCode::NominationsClosed));
     }
     if game.nominations_closed() {
         return Err(AppError::bad_request(match game.executed_today() {
             Some(name) => format!("Nominations are closed: {name} was already executed today"),
             None => "Nominations are closed: the day has ended".to_string(),
-        }));
+        })
+        .code(ErrorCode::NominationsClosed));
     }
     if game.was_nominated_today(player_name) {
         return Err(AppError::bad_request(format!(
             "{player_name} has already been nominated today"
-        )));
+        ))
+        .code(ErrorCode::AlreadyNominated));
     }
     if let Some(name) = nominator {
         if game.storyteller_nominates() {
             return Err(AppError::bad_request(
                 "Only the Storyteller can nominate while the Bishop is in play; leave the \
                  nominator out",
-            ));
+            )
+            .code(ErrorCode::CannotNominate));
         }
         if !game.eligible_nominators().iter().any(|n| n == name) {
             return Err(AppError::bad_request(format!(
                 "{name} can't nominate (dead, or already nominated today)"
-            )));
+            ))
+            .code(ErrorCode::CannotNominate));
         }
     }
     Ok(false)
@@ -222,8 +238,9 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
     let eligible = game.eligible_voters();
     let mut seen = HashSet::new();
     for voter in voters {
-        game.get_player(voter)
-            .ok_or_else(|| AppError::not_found(format!("Voter not found: {voter}")))?;
+        game.get_player(voter).ok_or_else(|| {
+            AppError::not_found(format!("Voter not found: {voter}")).code(ErrorCode::PlayerNotFound)
+        })?;
         if !seen.insert(voter.as_str()) {
             return Err(AppError::bad_request(format!("Duplicate voter: {voter}")));
         }
@@ -232,7 +249,8 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
                 format!("{voter} can't vote: only the Voudon and the dead can")
             } else {
                 format!("{voter} has no vote (dead vote already spent)")
-            }));
+            })
+            .code(ErrorCode::CannotVote));
         }
     }
     Ok(())
@@ -242,14 +260,17 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
 fn validate_judge(game: &GameState, nominator: Option<&str>, is_exile: bool) -> AppResult<()> {
     let judge = game.available_judge().ok_or_else(|| {
         AppError::bad_request("No living Judge with an ability to use is in play")
+            .code(ErrorCode::JudgeCannotRule)
     })?;
     if is_exile {
-        return Err(AppError::bad_request("The Judge can't rule on an exile"));
+        return Err(AppError::bad_request("The Judge can't rule on an exile")
+            .code(ErrorCode::JudgeCannotRule));
     }
     if nominator == Some(judge.name.as_str()) {
-        return Err(AppError::bad_request(
-            "The Judge can't rule on their own nomination",
-        ));
+        return Err(
+            AppError::bad_request("The Judge can't rule on their own nomination")
+                .code(ErrorCode::JudgeCannotRule),
+        );
     }
     Ok(())
 }
@@ -259,7 +280,7 @@ struct FinishedVote<'a> {
     player_name: &'a str,
     nominator: Option<&'a str>,
     voters: &'a [String],
-    /// Counted total, if it differs from the number of voters.
+    /// Counted total, if it differs from what the voters' reminders say.
     votes: Option<u32>,
     judge: Option<JudgeRuling>,
 }
@@ -289,7 +310,7 @@ async fn resolve_nomination(
             if judge.is_some() {
                 validate_judge(game, nominator, is_exile)?;
             }
-            let votes = votes.unwrap_or(voters.len() as u32);
+            let votes = votes.unwrap_or_else(|| game.count_votes(voters, is_exile));
             let player_name = player_name.to_string();
             let nominator = nominator.map(str::to_string);
             if !is_exile {
@@ -354,8 +375,8 @@ pub struct NominationRequest {
     /// have nominated yet today (anyone may call for a traveler's exile).
     #[schema(example = "Bob")]
     pub nominator: Option<String>,
-    /// Counted vote total, if it differs from the number of voters (e.g. a
-    /// Bureaucrat's vote counts three times). Defaults to `voters.len()`.
+    /// Counted vote total. Defaults to one per voter, adjusted for the
+    /// Bureaucrat's "3 Votes" and the Thief's "Negative Vote" reminders.
     pub votes: Option<u32>,
     /// The Judge forces the result: `pass` puts the nominee on the block for
     /// good, `fail` keeps them off it. Spends the Judge's ability.
@@ -476,7 +497,8 @@ pub struct SetVotersRequest {
     pub voters: Vec<String>,
 }
 
-/// Update the live tally's voter selection (replaces the whole list).
+/// Update the live tally's voter selection (replaces the whole list). To change
+/// one voter, use `POST /game/vote/voter`.
 #[utoipa::path(
     post, path = "/game/vote/voters", tag = "Game",
     request_body = SetVotersRequest,
@@ -493,9 +515,61 @@ async fn set_vote_voters(
     let game = state.manager.get_state().await?;
     let is_exile = state.vote.current().is_some_and(|v| v.is_exile);
     validate_voters(&game, &req.voters, is_exile)?;
-    if state.vote.set_voters(req.voters).await.is_none() {
-        return Err(AppError::bad_request("No vote in progress"));
+    if !state.vote.update_voters(|v| *v = req.voters).await {
+        return Err(no_vote_open());
     }
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
+fn no_vote_open() -> AppError {
+    AppError::bad_request("No vote in progress").code(ErrorCode::NoVoteOpen)
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SetVoterRequest {
+    #[schema(example = "Bob")]
+    pub player_name: String,
+    /// Whether their hand is up.
+    pub voting: bool,
+}
+
+/// Raise or lower one player's hand in the live tally.
+///
+/// Leaves everyone else's alone, so two devices can count together. Safe to
+/// repeat.
+#[utoipa::path(
+    post, path = "/game/vote/voter", tag = "Game",
+    request_body = SetVoterRequest,
+    responses(
+        (status = 200, description = "Tally updated; full game state returned", body = GameStateResponse),
+        (status = 400, description = "No vote in progress, or the player can't vote"),
+        (status = 404, description = "Player not found")
+    )
+)]
+async fn set_vote_voter(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<SetVoterRequest>,
+) -> AppResult<Json<GameStateResponse>> {
+    let game = state.manager.get_state().await?;
+    let tally = state.vote.current().ok_or_else(no_vote_open)?;
+    if req.voting {
+        validate_voters(
+            &game,
+            std::slice::from_ref(&req.player_name),
+            tally.is_exile,
+        )?;
+    } else if game.get_player(&req.player_name).is_none() {
+        return Err(AppError::player_not_found(&req.player_name));
+    }
+    state
+        .vote
+        .update_voters(|voters| {
+            voters.retain(|v| v != &req.player_name);
+            if req.voting {
+                voters.push(req.player_name);
+            }
+        })
+        .await;
     Ok(Json(build_game_state_response(&state).await?))
 }
 
@@ -511,8 +585,10 @@ async fn cancel_vote(State(state): State<AppState>) -> AppResult<Json<GameStateR
 
 #[derive(Deserialize, ToSchema)]
 pub struct ConfirmVoteRequest {
-    /// Counted vote total, if it differs from the number of selected voters
-    /// (e.g. a Bureaucrat's vote counts three times).
+    /// Everyone who voted, replacing the tally's selection. Send it to be sure
+    /// that what is recorded is what's on your screen.
+    pub voters: Option<Vec<String>>,
+    /// Counted vote total, to override the tally's own `votes`.
     pub votes: Option<u32>,
     /// The Judge forces the result: `pass` puts the nominee on the block for
     /// good, `fail` keeps them off it. Spends the Judge's ability.
@@ -533,17 +609,14 @@ async fn confirm_vote(
     State(state): State<AppState>,
     AppJson(req): AppJson<ConfirmVoteRequest>,
 ) -> AppResult<Json<NominationResponse>> {
-    let session = state
-        .vote
-        .clear_silent()
-        .ok_or_else(|| AppError::bad_request("No vote in progress"))?;
+    let session = state.vote.clear_silent().ok_or_else(no_vote_open)?;
     // Drama already played at vote/start; don't re-fire on the block change.
     match resolve_nomination(
         &state,
         FinishedVote {
             player_name: &session.player_name,
             nominator: session.nominator.as_deref(),
-            voters: &session.voters,
+            voters: req.voters.as_ref().unwrap_or(&session.voters),
             votes: req.votes,
             judge: req.judge,
         },
@@ -605,7 +678,9 @@ async fn end_day(
         .manager
         .execute(|game| {
             if !game.is_day() {
-                return Err(AppError::bad_request("The day has not begun"));
+                return Err(
+                    AppError::bad_request("The day has not begun").code(ErrorCode::WrongPhase)
+                );
             }
             state.vote.clear_silent();
             executed = game.chopping_block().map(|b| b.player_name);

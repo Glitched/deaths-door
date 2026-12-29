@@ -26,6 +26,8 @@ pub enum GameError {
     InvalidVersion(String),
     #[error("No events found for game {0}")]
     GameNotFound(Uuid),
+    #[error("Nothing to redo from here")]
+    NothingToRedo,
     #[error("Cannot replay empty event list")]
     EmptyReplay,
     #[error(transparent)]

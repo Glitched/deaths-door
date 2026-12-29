@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -45,30 +44,50 @@ fn ok(message: impl Into<String>) -> Json<OperationResponse> {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct LightingStatusResponse {
+    pub connected: bool,
+    pub serial_port: Option<SerialPortStatus>,
+    pub fixtures: FixtureStatus,
+    pub calibrated_positions: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SerialPortStatus {
+    pub port: String,
+    pub is_open: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct FixtureStatus {
+    pub light1: bool,
+    pub light2: bool,
+    pub fog: bool,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct SceneListResponse {
     pub scenes: Vec<String>,
 }
 
 #[utoipa::path(
     get, path = "/lights/status", tag = "Lighting",
-    responses((status = 200, description = "DMX connection status and detected devices"))
+    responses((status = 200, description = "DMX connection status and detected devices", body = LightingStatusResponse))
 )]
-async fn get_status(State(state): State<AppState>) -> Json<Value> {
+async fn get_status(State(state): State<AppState>) -> Json<LightingStatusResponse> {
     let status = state.lighting.status();
-    let port_info = status
-        .serial_port
-        .map(|port| json!({ "port": port, "is_open": true }))
-        .unwrap_or(Value::Null);
-    Json(json!({
-        "connected": status.connected,
-        "serial_port": port_info,
-        "fixtures": {
-            "light1": status.has_light1,
-            "light2": status.has_light2,
-            "fog": status.has_fog,
+    Json(LightingStatusResponse {
+        connected: status.connected,
+        serial_port: status.serial_port.map(|port| SerialPortStatus {
+            port,
+            is_open: true,
+        }),
+        fixtures: FixtureStatus {
+            light1: status.has_light1,
+            light2: status.has_light2,
+            fog: status.has_fog,
         },
-        "calibrated_positions": status.calibrated_positions,
-    }))
+        calibrated_positions: status.calibrated_positions,
+    })
 }
 
 #[utoipa::path(

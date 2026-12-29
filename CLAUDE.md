@@ -72,13 +72,17 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 
 **Characters and reminders**: `POST /players/set_character` turns one player into another character (Scarlet Woman → Imp); `/players/swap_character` trades two, moving alignments too before day 1 unless `swap_alignments` says otherwise. `POST /players/reorder` sets the seating, which decides `living_neighbors`. Status effects carry a source player and an expiry (`reminders`; `status_effects` stays a plain name list): both default from the character's `effect_rules` in the game data, expired ones are removed by the dusk/dawn event itself (or replaced via `becomes`, which is how the Courtier's "Drunk 1" → 2 → 3 counts its days), and those marked `ends_with_source` end when the source dies or changes character. The Drunk is a Townsfolk with "Is the Drunk"; the Lunatic is a Demon with "Is the Lunatic". Neither is ever dealt from the pool.
 
-**Live vote tally** (`vote.rs`): `POST /game/vote/start` opens an ephemeral tally (not event-sourced, like the timer) surfaced as `vote_in_progress` in `/game/state`/SSE so the overlay shows the count climbing; `POST /game/vote/voters` replaces the voter selection (full list each time), `POST /game/vote/cancel` abandons it, and `POST /game/vote/confirm` records the nomination through the same path as `POST /game/nominations`. The tally clears on phase changes, `day/end`, game switches (new/load/rewind/fork), and game end; a failed confirm restores it.
+**Night cards** (`night_info.rs`): each entry of `night_steps` says who to `wake`, why to `skip` it, what is `missing`, and has `cards` with what to show. A card's `truth` is always the true answer; `honesty` (`must_be_true`/`may_be_false`/`must_be_false`) and `reasons` say when the storyteller may or must lie (drunk, poisoned, the Drunk, a Recluse or Spy who changes the answer, a Vortox). The server never picks the lie. `choose` and `wakes` on a night step come from the game data. `POST /game/night/shown` optionally records what a player saw, for the journal and `previously_shown`; nothing may depend on it.
+
+**Staying in step** (`request_guard.rs`, `game_manager.rs`): every state has a `revision` that only rises (timer and votes included), and a `state_tag` naming the exact point in the game (the last event's ID). `POST`s run one at a time, so a handler must never wait on something slow; any of them accepts `Idempotency-Key` (a retry returns the first reply) and `If-Match: <state_tag>` (412 `stale_state` if the game moved on). Errors carry an `ErrorCode` (`app.rs`) besides `detail`: give new failures one that clients can act on.
+
+**Live vote tally** (`vote.rs`): `POST /game/vote/start` opens an ephemeral tally (not event-sourced, like the timer) surfaced as `vote_in_progress` in `/game/state`/SSE so the overlay shows the count climbing; `POST /game/vote/voter` raises or lowers one hand, `POST /game/vote/voters` replaces the whole selection, `POST /game/vote/cancel` abandons it, and `POST /game/vote/confirm` records the nomination through the same path as `POST /game/nominations`, optionally with the final `voters`. `votes` is the counted total with the "3 Votes" and "Negative Vote" reminders applied (`GameState::count_votes`), unless the request overrides it. The tally clears on phase changes, `day/end`, game switches (new/load/rewind/fork), and game end; a failed confirm restores it.
 
 **Game over & journal**: the state carries a derived `game_over_hint` (demon dead, or two players left with the demon standing — a hint, never a ruling) and `winner` once `POST /game/end {winner}` records the outcome (400 on re-end; rewind to change). `GET /game/journal` renders the event log as Markdown — sections per day/night, one line per event, winner at the bottom — ready to paste into the group chat.
 
 **Events** (`events.rs`): `EventPayload` is an internally-tagged serde enum (`#[serde(tag = "type")]`); the `type` tag values and JSON shape match the on-disk event log exactly. The pure `apply(state, event) -> GameState` and `replay()` functions live in `apply.rs`.
 
-**Event Store** (`event_store.rs`): `rusqlite`-backed persistence. Single `events` table with `game_id`, `sequence`, `event_type`, and JSON `payload`. Supports `get_events()`, `delete_after_sequence()` (rewind), and `fork_game()`.
+**Event Store** (`event_store.rs`): `rusqlite`-backed persistence. Single `events` table with `game_id`, `sequence`, `event_type`, and JSON `payload`. Supports `get_events()`, `undo_after_sequence()` (rewind), `redo()`, and `fork_game()`. Rewound events move to `undone_events`, grouped by rewind and keyed by the event they followed, so they can be redone from that point.
 
 **Character/Script System**: Character, traveler, and night-step definitions are embedded from `data/botc_data.json` (`include_str!`) and parsed into `Script`/`Character` structs. `scripts.rs` is the registry (`get_script_by_name`); all three base editions (Trouble Brewing, Sects & Violets, Bad Moon Rising) have their character pools, travelers, and night orders wired up. Every character and traveler has an icon in `static/icons`, named after it (`get_icon_path`); a test checks none are missing.
 
@@ -111,10 +115,11 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 ### Event Sourcing Endpoints
 
 - `GET /game/history` — Full event log with human-readable descriptions
-- `POST /game/rewind` — Rewind to a previous version (destructive — use fork first to preserve)
+- `POST /game/rewind` — Rewind to a previous version; the later events can be redone
+- `POST /game/undo` / `POST /game/redo` — Step back one event / restore what was undone from here (`GET /game/undone` lists the choices)
 - `POST /game/fork` — Branch from a version into a new independent game
 - `POST /game/load` — Load a saved game by ID
-- `GET /game/list` — List all saved game IDs
+- `GET /game/list` — List all saved games (IDs, plus script, players, dates, and winner)
 - `GET /game/stream` — SSE stream of game state changes
 
 ### Environment
@@ -132,7 +137,7 @@ This is a **Blood on the Clocktower game management system** with a real-time ov
 
 ### Testing Strategy
 
-Tests live in `backend/tests/`: `event_sourcing.rs` (unit tests for `apply`/`replay`/store), `api.rs` (HTTP integration tests through the real router via `tower::ServiceExt::oneshot`, backed by an in-memory store), and `effects.rs` (scene/sound pairing and audio durations). Tests that trigger scenes use `?silent=true` so `make test` never plays audio. `tests/common/mod.rs` has helpers:
+Tests live in `backend/tests/`: `night_info.rs` (night cards), `clients.rs` (revisions, retries, undo/redo, error codes, the API spec), `event_sourcing.rs` (unit tests for `apply`/`replay`/store), `api.rs` (HTTP integration tests through the real router via `tower::ServiceExt::oneshot`, backed by an in-memory store), and `effects.rs` (scene/sound pairing and audio durations). Tests that trigger scenes use `?silent=true` so `make test` never plays audio. `tests/common/mod.rs` has helpers:
 
 ```rust
 let app = test_app();                       // in-memory-backed router
@@ -172,7 +177,7 @@ Player data is returned with nested character objects:
 }
 ```
 
-Errors use a FastAPI-style `{"detail": "..."}` body.
+Errors use a `{"detail": "...", "code": "..."}` body.
 
 ### Error Handling
 
@@ -180,4 +185,5 @@ Errors use a FastAPI-style `{"detail": "..."}` body.
 - **404 Not Found**: Resource not found (player, role, script, scene, etc.)
 - **408 Request Timeout**: Role reveal timeout
 - **409 Conflict**: Duplicate player name
+- **412 Precondition Failed**: The game changed since the `If-Match` tag
 - Status effect removal is safe (no error if effect doesn't exist)

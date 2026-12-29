@@ -260,6 +260,13 @@ pub enum EventPayload {
     },
     /// The day closed without an execution.
     DayEnded,
+    /// What the storyteller showed players at a night step. A note only: no
+    /// rule depends on it.
+    InfoShown {
+        step: String,
+        players: Vec<String>,
+        shown: String,
+    },
     /// The storyteller ended the game; `winner` is "good" or "evil".
     GameEnded {
         winner: String,
@@ -299,6 +306,7 @@ impl EventPayload {
             EventPayload::ExileRecorded { .. } => "exile_recorded",
             EventPayload::PlayerExecuted { .. } => "player_executed",
             EventPayload::DayEnded => "day_ended",
+            EventPayload::InfoShown { .. } => "info_shown",
             EventPayload::GameEnded { .. } => "game_ended",
         }
     }
@@ -544,6 +552,11 @@ pub fn describe_event(payload: &EventPayload) -> String {
             )
         }
         EventPayload::DayEnded => "Nobody was executed".to_string(),
+        EventPayload::InfoShown {
+            step,
+            players,
+            shown,
+        } => format!("{} saw {shown} ({step})", players.join(" and ")),
         EventPayload::GameEnded { winner } => match winner.as_str() {
             "good" => "Good wins!".to_string(),
             "evil" => "Evil wins!".to_string(),

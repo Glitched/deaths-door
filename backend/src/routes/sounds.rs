@@ -51,7 +51,7 @@ async fn play_sound(Path(name): Path<String>) -> AppResult<Json<PlaySoundRespons
 /// List all available sounds grouped by category.
 #[utoipa::path(
     get, path = "/sounds/list", tag = "Sounds",
-    responses((status = 200, description = "Available sounds grouped by category"))
+    responses((status = 200, description = "Available sounds grouped by category", body = std::collections::HashMap<String, Vec<String>>))
 )]
 async fn list_sounds() -> Json<Value> {
     // Preserve the Python category ordering.

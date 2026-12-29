@@ -3,7 +3,6 @@
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -63,7 +62,7 @@ async fn fetch_timer(State(state): State<AppState>) -> Json<TimerStateResponse> 
 
 /// Set the timer to a specific number of seconds and start it.
 #[utoipa::path(
-    get, path = "/timer/set/{seconds}", tag = "Timer",
+    method(get, post), path = "/timer/set/{seconds}", tag = "Timer",
     params(("seconds" = i64, Path, description = "Seconds to set, 0..=3600")),
     responses(
         (status = 200, description = "Timer set", body = TimerOperationResponse),
@@ -86,7 +85,7 @@ async fn set_timer(
 
 /// Add (or subtract) seconds from the timer.
 #[utoipa::path(
-    get, path = "/timer/add/{seconds}", tag = "Timer",
+    method(get, post), path = "/timer/add/{seconds}", tag = "Timer",
     params(("seconds" = i64, Path, description = "Seconds to add (may be negative)")),
     responses(
         (status = 200, description = "Timer adjusted", body = TimerOperationResponse),
@@ -113,7 +112,7 @@ pub struct StartQuery {
 
 /// Start the timer, optionally setting it to a number of seconds first.
 #[utoipa::path(
-    get, path = "/timer/start", tag = "Timer",
+    method(get, post), path = "/timer/start", tag = "Timer",
     params(StartQuery),
     responses(
         (status = 200, description = "Timer started", body = TimerOperationResponse),
@@ -138,7 +137,7 @@ async fn start_timer(
 
 /// Stop the timer.
 #[utoipa::path(
-    get, path = "/timer/stop", tag = "Timer",
+    method(get, post), path = "/timer/stop", tag = "Timer",
     responses((status = 200, description = "Timer stopped", body = TimerOperationResponse))
 )]
 async fn stop_timer(State(state): State<AppState>) -> Json<TimerOperationResponse> {
@@ -155,16 +154,23 @@ pub struct PushTokenRequest {
     pub push_token: String,
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct PushTokenResponse {
+    pub status: String,
+}
+
 /// Register a Live Activity push token.
 #[utoipa::path(
     post, path = "/timer/push_token", tag = "Timer",
     request_body = PushTokenRequest,
-    responses((status = 200, description = "Token registered"))
+    responses((status = 200, description = "Token registered", body = PushTokenResponse))
 )]
 async fn register_push_token(
     State(state): State<AppState>,
     AppJson(req): AppJson<PushTokenRequest>,
-) -> Json<serde_json::Value> {
+) -> Json<PushTokenResponse> {
     state.timer.apns().register_token(req.push_token);
-    Json(json!({ "status": "registered" }))
+    Json(PushTokenResponse {
+        status: "registered".to_string(),
+    })
 }

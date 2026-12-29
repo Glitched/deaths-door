@@ -1444,7 +1444,7 @@ fn store_append_and_load_round_trip() {
 }
 
 #[test]
-fn store_delete_after_sequence_rewinds() {
+fn store_undo_after_sequence_rewinds() {
     let store = EventStore::in_memory().unwrap();
     let game_id = Uuid::new_v4();
     let mut state = GameState::initial(game_id, "");
@@ -1469,7 +1469,7 @@ fn store_delete_after_sequence_rewinds() {
     assert_eq!(store.get_latest_sequence(game_id).unwrap(), 2);
 
     // Delete everything after sequence 0 (keep only GameCreated).
-    let deleted = store.delete_after_sequence(game_id, 0).unwrap();
+    let deleted = store.undo_after_sequence(game_id, 0).unwrap();
     assert_eq!(deleted, 2);
     assert_eq!(store.get_events(game_id, None).unwrap().len(), 1);
 }

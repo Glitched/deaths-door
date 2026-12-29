@@ -2,18 +2,21 @@
 
 use std::sync::Arc;
 
+use axum::body::to_bytes;
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use serde::Serialize;
 use serde_json::json;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
-use utoipa::OpenApi;
+use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::effects::EffectsEngine;
@@ -21,6 +24,7 @@ use crate::error::{GameError, StoreError};
 use crate::event_store::EventStore;
 use crate::game_manager::GameManager;
 use crate::lighting::LightingManager;
+use crate::request_guard::{self, RequestGuard};
 use crate::routes;
 use crate::timer_state::TimerState;
 use crate::vote::VoteSession;
@@ -34,6 +38,8 @@ pub struct AppState {
     pub effects: Arc<EffectsEngine>,
     /// The live vote tally, if one is being taken (ephemeral, like the timer).
     pub vote: Arc<VoteSession>,
+    /// Runs changes one at a time and remembers recent ones, for safe retries.
+    pub guard: Arc<RequestGuard>,
 }
 
 impl AppState {
@@ -60,15 +66,67 @@ impl AppState {
             lighting,
             effects,
             vote,
+            guard: Arc::new(RequestGuard::default()),
         }
     }
 }
 
-/// An error that maps to an HTTP status and a FastAPI-style `{"detail": ...}` body.
+/// Why a request failed, for clients to act on. `detail` is for people to read
+/// and may be reworded; these values don't change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The request is malformed, or a value in it isn't allowed.
+    InvalidRequest,
+    NotFound,
+    Internal,
+    /// The game changed since the state named in `If-Match`. Nothing was done.
+    StaleState,
+    /// The `Idempotency-Key` was already used for a different request.
+    RequestIdReused,
+    PlayerNotFound,
+    CharacterNotFound,
+    /// Another player already has the name.
+    NameTaken,
+    /// It is day and the request needs night, or the other way round.
+    WrongPhase,
+    /// The game already has a winner.
+    GameEnded,
+    NoVoteOpen,
+    /// The player was already nominated (or their exile called) today.
+    AlreadyNominated,
+    NominationsClosed,
+    /// The nominator is dead, already nominated today, or a Bishop is in play.
+    CannotNominate,
+    /// A voter has no vote to give.
+    CannotVote,
+    JudgeCannotRule,
+    /// The role pool is empty.
+    NoRolesLeft,
+    /// The player isn't in `deaths_to_announce`.
+    NotAwaitingAnnouncement,
+    /// Roles weren't revealed before the long poll ran out; ask again.
+    RolesNotRevealed,
+    /// The version to rewind or fork to doesn't exist.
+    InvalidVersion,
+    GameNotFound,
+    NothingToRedo,
+}
+
+/// The body of every error response.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorBody {
+    /// What went wrong, in words.
+    pub detail: String,
+    pub code: ErrorCode,
+}
+
+/// An error that maps to an HTTP status and an [`ErrorBody`].
 #[derive(Debug)]
 pub struct AppError {
     pub status: StatusCode,
     pub detail: String,
+    pub code: ErrorCode,
 }
 
 impl AppError {
@@ -76,7 +134,19 @@ impl AppError {
         AppError {
             status,
             detail: detail.into(),
+            code: match status {
+                StatusCode::NOT_FOUND => ErrorCode::NotFound,
+                s if s.is_server_error() => ErrorCode::Internal,
+                _ => ErrorCode::InvalidRequest,
+            },
         }
+    }
+    /// Give a more specific code than the status implies.
+    pub fn code(self, code: ErrorCode) -> Self {
+        AppError { code, ..self }
+    }
+    pub fn player_not_found(name: &str) -> Self {
+        Self::not_found(format!("Player not found: {name}")).code(ErrorCode::PlayerNotFound)
     }
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, detail)
@@ -97,7 +167,11 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "detail": self.detail }))).into_response()
+        let body = ErrorBody {
+            detail: self.detail,
+            code: self.code,
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -106,8 +180,14 @@ impl From<GameError> for AppError {
     fn from(err: GameError) -> Self {
         match err {
             // Validation failures the caller can fix.
-            GameError::InvalidVersion(_) | GameError::GameNotFound(_) => {
-                AppError::bad_request(err.to_string())
+            GameError::InvalidVersion(_) => {
+                AppError::bad_request(err.to_string()).code(ErrorCode::InvalidVersion)
+            }
+            GameError::GameNotFound(_) => {
+                AppError::bad_request(err.to_string()).code(ErrorCode::GameNotFound)
+            }
+            GameError::NothingToRedo => {
+                AppError::bad_request(err.to_string()).code(ErrorCode::NothingToRedo)
             }
             // Internal invariants / storage problems.
             GameError::NoActiveGame | GameError::EmptyReplay | GameError::Storage(_) => {
@@ -145,6 +225,27 @@ where
     }
 }
 
+/// Give errors raised outside our handlers (a bad path parameter, a wrong
+/// method, a panic) the same JSON body as the rest.
+async fn json_errors(response: Response) -> Response {
+    let status = response.status();
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    if is_json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let detail = match String::from_utf8_lossy(&body).trim() {
+        "" => status.canonical_reason().unwrap_or("Error").to_string(),
+        text => text.to_string(),
+    };
+    AppError::new(status, detail).into_response()
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "version": "0.0.1" }))
 }
@@ -170,15 +271,24 @@ A new game starts with an **empty role pool**. The usual sequence is:
 
 ## Real-time updates
 
-`GET /game/stream` is a Server-Sent Events stream: each `data:` frame is the full game-state JSON (the `/game/state` response minus `timer`), sent on connect and after every mutation. REST endpoints remain available for polling.
+`GET /game/stream` is a Server-Sent Events stream: each `data:` frame is the same JSON as `/game/state`, sent on connect and after every change, including each second of a running timer. REST endpoints remain available for polling.
+
+Every state carries a `revision` that only goes up, even across rewinds and server restarts. Ignore a state whose `revision` is lower than the last one you showed: responses and stream frames can arrive out of order.
+
+## Safe retries and outdated screens
+
+Two optional headers work on every `POST`:
+
+- `Idempotency-Key`: any unique string, such as a UUID. If a reply gets lost, send the same request with the same key: a change that already happened isn't made again, and you get the original reply. Keys are remembered for the last 256 requests, until the server restarts.
+- `If-Match`: the `state_tag` of the state on screen. If the game has changed since, nothing happens and the reply is 412 with code `stale_state`. Worth sending with rewinds and other changes that would be wrong on an old screen. The timer and an open vote tally don't change the tag.
 
 ## Event sourcing
 
-Every mutation is an event. `GET /game/history` returns the log with the version each event produced; `POST /game/rewind` (destructive) and `POST /game/fork` (non-destructive) operate on those versions.
+Every mutation is an event. `GET /game/history` returns the log with the version each event produced; `POST /game/rewind` and `POST /game/fork` operate on those versions. Nothing is lost by going back: `POST /game/undo` steps back once, and `POST /game/redo` returns to what was undone while `can_redo` is true.
 
 ## Errors
 
-All errors share the shape `{ "detail": "<message>" }`. Common statuses: 400 (validation), 404 (not found), 408 (role-reveal timeout), 409 (duplicate player), 422 (malformed or ill-typed request body).
+All errors share the shape `{ "detail": "<message>", "code": "<code>" }`. Show `detail` to people and act on `code`, whose values are listed under `ErrorCode`. Common statuses: 400 (validation), 404 (not found), 408 (role-reveal timeout), 409 (duplicate player), 412 (outdated `If-Match`), 422 (malformed or ill-typed request body).
 "#
     ),
     tags(
@@ -190,8 +300,67 @@ All errors share the shape `{ "detail": "<message>" }`. Common statuses: 400 (va
         (name = "Sounds", description = "Play sound effects."),
         (name = "Lighting", description = "DMX lighting scenes, fixtures, and player spotlights.")
     )
+,
+    components(schemas(ErrorBody, ErrorCode))
 )]
 struct ApiDoc;
+
+/// Document what applies to every endpoint: the error body, and the headers
+/// that work on any change.
+fn finish_spec(api: utoipa::openapi::OpenApi) -> serde_json::Value {
+    let mut spec = serde_json::to_value(api).unwrap_or_default();
+    let error = json!({
+        "application/json": { "schema": { "$ref": "#/components/schemas/ErrorBody" } }
+    });
+    let headers = [
+        (
+            "Idempotency-Key",
+            "Unique per change; repeating it returns the first reply instead of making the change again.",
+        ),
+        (
+            "If-Match",
+            "The `state_tag` this change is based on; 412 if the game has moved on.",
+        ),
+    ]
+    .map(|(name, description)| {
+        json!({
+            "name": name, "in": "header", "required": false,
+            "description": description, "schema": { "type": "string" }
+        })
+    });
+    let paths = spec["paths"].as_object_mut().into_iter().flatten();
+    for (_, item) in paths {
+        for (method, operation) in item.as_object_mut().into_iter().flatten() {
+            let Some(operation) = operation.as_object_mut() else {
+                continue;
+            };
+            if method == "post" {
+                let parameters = operation.entry("parameters").or_insert_with(|| json!([]));
+                if let Some(parameters) = parameters.as_array_mut() {
+                    parameters.extend(headers.iter().cloned());
+                }
+                // Operations also served as GET need an ID of their own.
+                if let Some(id) = operation.get("operationId").and_then(|id| id.as_str()) {
+                    if id.ends_with("_timer") || id == "add_seconds" {
+                        operation.insert("operationId".into(), json!(format!("{id}_post")));
+                    }
+                }
+            }
+            let responses = operation.entry("responses").or_insert_with(|| json!({}));
+            if let Some(responses) = responses.as_object_mut() {
+                for (status, response) in responses.iter_mut() {
+                    if status.starts_with(['4', '5']) && response.get("content").is_none() {
+                        response["content"] = error.clone();
+                    }
+                }
+                responses.entry("default").or_insert_with(
+                    || json!({ "description": "Any other error", "content": error.clone() }),
+                );
+            }
+        }
+    }
+    spec
+}
 
 /// Build the full application router.
 pub fn build_router(state: AppState) -> Router {
@@ -206,12 +375,13 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::lights::router())
         .split_for_parts();
 
+    let spec = finish_spec(api);
     let router = router
         .route("/health", get(health))
         .route(
             "/openapi.json",
             get(move || {
-                let spec = api.clone();
+                let spec = spec.clone();
                 async move { Json(spec) }
             }),
         )
@@ -225,11 +395,16 @@ pub fn build_router(state: AppState) -> Router {
         .fallback_service(
             ServeDir::new("static/app").fallback(ServeFile::new("static/app/index.html")),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_guard::guard,
+        ))
         .with_state(state);
 
     router
         // A panic in a handler becomes a 500 and the server stays up.
         .layer(CatchPanicLayer::new())
+        .layer(middleware::map_response(json_errors))
         // Log method/path/status/latency for every request.
         .layer(
             TraceLayer::new_for_http()

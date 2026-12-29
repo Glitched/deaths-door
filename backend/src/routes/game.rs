@@ -2,31 +2,32 @@
 
 use std::convert::Infallible;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
+use chrono::{DateTime, Utc};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::alignment::Alignment;
-use crate::app::{AppError, AppJson, AppResult, AppState};
+use crate::app::{AppError, AppJson, AppResult, AppState, ErrorCode};
 use crate::apply::apply;
 use crate::character::CharacterOut;
 use crate::effects::ActiveEffect;
 use crate::events::{describe_event, EventPayload};
-use crate::game_manager::Transition;
+use crate::game_manager::{GameSummary, Snapshot, Transition};
 use crate::game_state::{
     game_state_to_included_role_outs, ChoppingBlock, ExecutionResult, Exile, GameState, Nomination,
     Phase,
 };
 use crate::lighting::LightingScene;
-use crate::night_step::NightStep;
+use crate::night_info::NightStepOut;
 use crate::player::PlayerOut;
 use crate::routes::timer::TimerStateResponse;
 use crate::script_name::ScriptName;
@@ -45,6 +46,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_game_state))
         .routes(routes!(get_night_phase))
         .routes(routes!(set_night_step))
+        .routes(routes!(record_shown))
         .routes(routes!(set_first_night))
         .routes(routes!(set_demon_bluffs))
         .routes(routes!(set_chopping_block))
@@ -53,6 +55,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_game_journal))
         .routes(routes!(get_game_history))
         .routes(routes!(rewind_game))
+        .routes(routes!(undo))
+        .routes(routes!(redo))
+        .routes(routes!(list_undone))
         .routes(routes!(fork_game))
         .routes(routes!(load_game))
         .routes(routes!(list_games))
@@ -64,6 +69,13 @@ pub fn router() -> OpenApiRouter<AppState> {
 /// The full game-state snapshot pushed over SSE and embedded in `/game/state`.
 #[derive(Serialize, ToSchema)]
 pub struct GameStateBase {
+    pub game_id: Uuid,
+    /// How many events the game has; also its position for rewind and fork.
+    /// Goes down on a rewind, so use `revision` to tell which state is newer.
+    pub version: i64,
+    /// Identifies this exact state of the game. Send it as `If-Match` to have a
+    /// change refused if the game has moved on.
+    pub state_tag: Uuid,
     pub script_name: String,
     /// Players in seating order, clockwise.
     pub players: Vec<PlayerOut>,
@@ -81,8 +93,9 @@ pub struct GameStateBase {
     /// `POST /game/chopping_block`; cleared automatically when that player dies
     /// or is removed, or when night begins.
     pub chopping_block: Option<ChoppingBlock>,
-    /// Night steps for the current phase, filtered to roles in play.
-    pub night_steps: Vec<NightStep>,
+    /// Night steps for the current phase, filtered to roles in play, with who to
+    /// wake and what to show them.
+    pub night_steps: Vec<NightStepOut>,
     pub living_player_count: usize,
     /// Votes needed to execute (>= 50% of living players).
     pub execution_threshold: usize,
@@ -144,6 +157,9 @@ pub struct GameStateBase {
 
 pub fn game_state_base(state: &GameState) -> GameStateBase {
     GameStateBase {
+        game_id: state.game_id,
+        version: state.version,
+        state_tag: state.last_event,
         script_name: state.script_name.clone(),
         players: state.players.iter().map(|p| state.player_out(p)).collect(),
         current_night_step: state.current_night_step.clone(),
@@ -157,7 +173,7 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
             .map(|c| c.to_out())
             .collect(),
         chopping_block: state.chopping_block(),
-        night_steps: state.get_night_steps(),
+        night_steps: state.night_steps_out(),
         living_player_count: state.living_player_count(),
         execution_threshold: state.execution_threshold(),
         majority_required: !state.voudon_votes(),
@@ -190,6 +206,11 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
 /// playing scene effect).
 #[derive(Serialize, ToSchema)]
 pub struct GameStateResponse {
+    /// Goes up with every change to anything here, including the timer and an
+    /// open vote. Ignore a state with a lower number than the last one shown.
+    pub revision: u64,
+    /// Whether `POST /game/redo` has something to restore.
+    pub can_redo: bool,
     #[serde(flatten)]
     pub base: GameStateBase,
     pub timer: TimerStateResponse,
@@ -202,20 +223,24 @@ pub struct GameStateResponse {
 }
 
 pub async fn build_game_state_response(state: &AppState) -> AppResult<GameStateResponse> {
-    let game = state.manager.get_state().await?;
-    Ok(with_live_state(&game, state).await)
+    let snapshot = state.manager.snapshot().await?;
+    Ok(with_live_state(&snapshot, state).await)
 }
 
 /// Combine the game state with the ephemeral live state. The timer, active
 /// effect, and live tally are read live, so broadcasts carry the current
-/// countdown / scene / vote count.
-async fn with_live_state(game: &GameState, app: &AppState) -> GameStateResponse {
+/// countdown / scene / vote count. They are read after the revision, so a state
+/// is never older than its number says.
+async fn with_live_state(snapshot: &Snapshot, app: &AppState) -> GameStateResponse {
+    let game = &snapshot.state;
     let mut base = game_state_base(game);
-    let vote_in_progress = app.vote.current();
+    let vote_in_progress = app.vote.current().map(|v| v.to_out(game));
     if vote_in_progress.as_ref().is_some_and(|v| v.is_exile) {
         base.eligible_voters = game.players.iter().map(|p| p.name.clone()).collect();
     }
     GameStateResponse {
+        revision: snapshot.revision,
+        can_redo: snapshot.can_redo,
         base,
         timer: TimerStateResponse {
             is_running: app.timer.get_is_running().await,
@@ -227,8 +252,10 @@ async fn with_live_state(game: &GameState, app: &AppState) -> GameStateResponse 
 }
 
 /// Build one SSE frame (same shape as `GET /game/state`).
-async fn sse_frame(game: &GameState, app: &AppState) -> String {
-    serde_json::to_string(&with_live_state(game, app).await).unwrap_or_else(|_| "{}".to_string())
+async fn sse_frame(app: &AppState) -> Option<Result<Event, Infallible>> {
+    let state = build_game_state_response(app).await.ok()?;
+    let json = serde_json::to_string(&state).ok()?;
+    Some(Ok(Event::default().data(json)))
 }
 
 // --- New game ---
@@ -294,26 +321,30 @@ async fn get_game_script_roles(
 }
 
 /// First-night steps for the current game (filtered to roles in play).
-#[utoipa::path(get, path = "/game/script/night/first", tag = "Game", responses((status = 200, body = [NightStep])))]
-async fn get_first_night_steps(State(state): State<AppState>) -> AppResult<Json<Vec<NightStep>>> {
+#[utoipa::path(get, path = "/game/script/night/first", tag = "Game", responses((status = 200, body = [NightStepOut])))]
+async fn get_first_night_steps(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<NightStepOut>>> {
     let mut game = state.manager.get_state().await?;
     game.is_first_night = true;
-    Ok(Json(game.get_night_steps()))
+    Ok(Json(game.night_steps_out()))
 }
 
 /// Subsequent-night steps for the current game (filtered to roles in play).
-#[utoipa::path(get, path = "/game/script/night/other", tag = "Game", responses((status = 200, body = [NightStep])))]
-async fn get_other_night_steps(State(state): State<AppState>) -> AppResult<Json<Vec<NightStep>>> {
+#[utoipa::path(get, path = "/game/script/night/other", tag = "Game", responses((status = 200, body = [NightStepOut])))]
+async fn get_other_night_steps(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<NightStepOut>>> {
     let mut game = state.manager.get_state().await?;
     game.is_first_night = false;
-    Ok(Json(game.get_night_steps()))
+    Ok(Json(game.night_steps_out()))
 }
 
 /// Night steps for the current phase (first vs. other, based on game state).
-#[utoipa::path(get, path = "/game/script/night/steps", tag = "Game", responses((status = 200, body = [NightStep])))]
-async fn get_night_steps(State(state): State<AppState>) -> AppResult<Json<Vec<NightStep>>> {
+#[utoipa::path(get, path = "/game/script/night/steps", tag = "Game", responses((status = 200, body = [NightStepOut])))]
+async fn get_night_steps(State(state): State<AppState>) -> AppResult<Json<Vec<NightStepOut>>> {
     let game = state.manager.get_state().await?;
-    Ok(Json(game.get_night_steps()))
+    Ok(Json(game.night_steps_out()))
 }
 
 /// All status effects currently introduced by characters in the game.
@@ -441,6 +472,68 @@ async fn set_first_night(
     }))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct InfoShownRequest {
+    /// The night step, e.g. "Empath".
+    #[schema(example = "Empath")]
+    pub step: String,
+    /// Who saw it.
+    #[schema(example = json!(["Alice"]))]
+    pub players: Vec<String>,
+    /// What they were shown, in words for the journal.
+    #[schema(example = "1")]
+    pub shown: String,
+}
+
+/// Record what players were shown at a night step. Optional.
+///
+/// Nothing depends on it. It goes in the journal, and comes back as
+/// `previously_shown` on that player's later cards, which helps to keep a drunk
+/// or poisoned player's false information consistent.
+#[utoipa::path(
+    post, path = "/game/night/shown", tag = "Game",
+    request_body = InfoShownRequest,
+    responses(
+        (status = 200, description = "Recorded; full game state returned", body = GameStateResponse),
+        (status = 400, description = "No players given, or nothing was shown"),
+        (status = 404, description = "Player or night step not found")
+    )
+)]
+async fn record_shown(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<InfoShownRequest>,
+) -> AppResult<Json<GameStateResponse>> {
+    if req.players.is_empty() || req.shown.trim().is_empty() {
+        return Err(AppError::bad_request("Say who was shown what"));
+    }
+    state
+        .manager
+        .execute(|game| {
+            if let Some(name) = req.players.iter().find(|n| game.get_player(n).is_none()) {
+                return Err(AppError::player_not_found(name));
+            }
+            let known = game.get_script().is_some_and(|s| {
+                s.first_night_steps
+                    .iter()
+                    .chain(&s.other_night_steps)
+                    .any(|step| step.name == req.step)
+            });
+            if !known {
+                return Err(AppError::not_found(format!(
+                    "Night step not found: {}",
+                    req.step
+                )));
+            }
+            Ok(Some(EventPayload::InfoShown {
+                step: req.step.clone(),
+                players: req.players.clone(),
+                shown: req.shown.trim().to_string(),
+            }))
+        })
+        .await?;
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
 // --- Demon bluffs ---
 
 #[derive(Deserialize, ToSchema)]
@@ -494,6 +587,7 @@ async fn set_demon_bluffs(
                         .map(|c| c.name.clone())
                         .ok_or_else(|| {
                             AppError::not_found(format!("Role '{name}' not found in script"))
+                                .code(ErrorCode::CharacterNotFound)
                         })
                 })
                 .collect::<AppResult<Vec<_>>>()?;
@@ -539,17 +633,15 @@ async fn set_chopping_block(
         .manager
         .execute(|game| {
             if game.get_player(&req.player_name).is_none() {
-                return Err(AppError::not_found(format!(
-                    "Player not found: {}",
-                    req.player_name
-                )));
+                return Err(AppError::player_not_found(&req.player_name));
             }
             // Setting the block by hand may override a Judge's ruling.
             if game.is_day() && game.nominations_closed() && !game.execution_forced() {
                 return Err(AppError::bad_request(match game.executed_today() {
                     Some(name) => format!("{name} was already executed today"),
                     None => "The day has already ended".to_string(),
-                }));
+                })
+                .code(ErrorCode::NominationsClosed));
             }
             Ok(Some(EventPayload::ChoppingBlockSet {
                 player_name: req.player_name.clone(),
@@ -619,7 +711,8 @@ async fn end_game(
             if game.winner.is_some() {
                 return Err(AppError::bad_request(
                     "The game has already ended (rewind to change the outcome)",
-                ));
+                )
+                .code(ErrorCode::GameEnded));
             }
             state.vote.clear_silent();
             Ok(Some(EventPayload::GameEnded {
@@ -762,8 +855,8 @@ pub struct RewindRequest {
     pub to_version: i64,
 }
 
-/// Rewind the current game to a previous version (destructive — deletes later
-/// events). Use `POST /game/fork` first to preserve the original timeline.
+/// Rewind the current game to a previous version. The later events are kept, and
+/// `POST /game/redo` restores them.
 #[utoipa::path(
     post, path = "/game/rewind", tag = "Game",
     request_body = RewindRequest,
@@ -779,6 +872,83 @@ async fn rewind_game(
     state.vote.clear_silent();
     state.manager.rewind(req.to_version).await?;
     Ok(Json(build_game_state_response(&state).await?))
+}
+
+/// Undo the last event, whatever it was. Undo again to go further back.
+#[utoipa::path(
+    post, path = "/game/undo", tag = "Game",
+    responses(
+        (status = 200, description = "The state before the last event", body = GameStateResponse),
+        (status = 400, description = "Nothing to undo: the game was only just created")
+    )
+)]
+async fn undo(State(state): State<AppState>) -> AppResult<Json<GameStateResponse>> {
+    state.manager.undo().await?;
+    state.vote.cancel().await;
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
+#[derive(Deserialize, IntoParams)]
+pub struct RedoParams {
+    /// The branch to restore, from `GET /game/undone`. Defaults to the latest.
+    pub branch_id: Option<Uuid>,
+}
+
+/// Restore what was undone from this point.
+///
+/// Brings back everything that one undo or rewind removed. If other events were
+/// recorded since, undo those first; `GET /game/undone` then lists each version
+/// of what happened next.
+#[utoipa::path(
+    post, path = "/game/redo", tag = "Game",
+    params(RedoParams),
+    responses(
+        (status = 200, description = "The restored state", body = GameStateResponse),
+        (status = 400, description = "Nothing was undone from here")
+    )
+)]
+async fn redo(
+    State(state): State<AppState>,
+    Query(params): Query<RedoParams>,
+) -> AppResult<Json<GameStateResponse>> {
+    state.manager.redo(params.branch_id).await?;
+    state.vote.cancel().await;
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UndoneBranchOut {
+    pub id: Uuid,
+    pub undone_at: DateTime<Utc>,
+    /// What redoing it brings back, in order.
+    pub events: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UndoneResponse {
+    /// Latest first.
+    pub branches: Vec<UndoneBranchOut>,
+}
+
+/// What `POST /game/redo` can restore from this point.
+#[utoipa::path(get, path = "/game/undone", tag = "Game", responses((status = 200, body = UndoneResponse)))]
+async fn list_undone(State(state): State<AppState>) -> AppResult<Json<UndoneResponse>> {
+    state.manager.get_state().await?;
+    let branches = state.manager.get_undone().await?;
+    Ok(Json(UndoneResponse {
+        branches: branches
+            .into_iter()
+            .map(|b| UndoneBranchOut {
+                id: b.id,
+                undone_at: b.undone_at,
+                events: b
+                    .events
+                    .iter()
+                    .map(|e| describe_event(&e.payload))
+                    .collect(),
+            })
+            .collect(),
+    }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -835,8 +1005,10 @@ async fn load_game(
     State(state): State<AppState>,
     AppJson(req): AppJson<LoadGameRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
-    let game_id = Uuid::parse_str(&req.game_id)
-        .map_err(|_| AppError::bad_request(format!("Invalid game ID: {}", req.game_id)))?;
+    let game_id = Uuid::parse_str(&req.game_id).map_err(|_| {
+        AppError::bad_request(format!("Invalid game ID: {}", req.game_id))
+            .code(ErrorCode::GameNotFound)
+    })?;
     state.vote.clear_silent();
     state.manager.load_game(game_id).await?;
     Ok(Json(build_game_state_response(&state).await?))
@@ -845,29 +1017,32 @@ async fn load_game(
 #[derive(Serialize, ToSchema)]
 pub struct GameListResponse {
     pub game_ids: Vec<String>,
+    /// The same games with enough to tell them apart, most recent first.
+    pub games: Vec<GameSummary>,
 }
 
-/// List all saved game ids. Use with `POST /game/load` to switch games.
+/// List all saved games. Use with `POST /game/load` to switch games.
 #[utoipa::path(get, path = "/game/list", tag = "Game", responses((status = 200, body = GameListResponse)))]
 async fn list_games(State(state): State<AppState>) -> AppResult<Json<GameListResponse>> {
     let ids = state.manager.list_games().await?;
     Ok(Json(GameListResponse {
         game_ids: ids.iter().map(|g| g.to_string()).collect(),
+        games: state.manager.game_summaries().await?,
     }))
 }
 
 /// Stream game-state changes via Server-Sent Events.
 ///
-/// Emits the full game state (the `GameStateResponse` minus `timer`) as a JSON
-/// object in each `data:` frame — once immediately on connect, then again after
-/// every mutation. Prefer this over polling `GET /game/state`.
+/// Emits the same JSON as `GET /game/state` in each `data:` frame: once on
+/// connect, then again after every change, including each second of a running
+/// timer. Prefer this over polling.
 #[utoipa::path(
     get, path = "/game/stream", tag = "Game",
     responses((
         status = 200,
         description = "SSE stream; each event's data is a game-state JSON object",
         content_type = "text/event-stream",
-        body = GameStateBase
+        body = GameStateResponse
     ))
 )]
 async fn stream_game_state(
@@ -875,20 +1050,18 @@ async fn stream_game_state(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.manager.subscribe();
 
-    // Full state (with timer) immediately on connect.
-    let initial_event = match state.manager.get_state().await.ok() {
-        Some(ref game) => Some(Ok(Event::default().data(sse_frame(game, &state).await))),
-        None => None,
-    };
+    // Full state immediately on connect.
+    let initial_event = sse_frame(&state).await;
 
-    // Then a frame on every game mutation and every timer change.
+    // Then a frame on every game mutation and every timer change. A frame shows
+    // the state as it is by then, so a slow client catches up at once.
     let app = state.clone();
     let updates = BroadcastStream::new(rx)
-        .filter_map(|res| res.ok())
-        .then(move |game| {
+        .then(move |_| {
             let app = app.clone();
-            async move { Ok(Event::default().data(sse_frame(&game, &app).await)) }
-        });
+            async move { sse_frame(&app).await }
+        })
+        .filter_map(|frame| frame);
 
     let stream = tokio_stream::iter(initial_event).chain(updates);
     Sse::new(stream).keep_alive(KeepAlive::default())

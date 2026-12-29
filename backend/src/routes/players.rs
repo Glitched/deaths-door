@@ -11,7 +11,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::alignment::Alignment;
-use crate::app::{AppError, AppJson, AppResult, AppState};
+use crate::app::{AppError, AppJson, AppResult, AppState, ErrorCode};
 use crate::events::EventPayload;
 use crate::game_state::{GameState, PlayerState};
 use crate::lighting::LightingScene;
@@ -47,7 +47,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 fn get_player_or_404<'a>(state: &'a GameState, name: &str) -> AppResult<&'a PlayerState> {
     state
         .get_player(name)
-        .ok_or_else(|| AppError::not_found(format!("Player not found: {name}")))
+        .ok_or_else(|| AppError::player_not_found(name))
 }
 
 fn to_out(state: &GameState, name: &str) -> AppResult<PlayerOut> {
@@ -62,9 +62,10 @@ pub(crate) async fn push_counts(state: &AppState, game: &GameState) {
 
 fn require_unused_name(game: &GameState, name: &str) -> AppResult<()> {
     if game.get_player(name).is_some() {
-        return Err(AppError::conflict(format!(
-            "Player with name {name} already exists."
-        )));
+        return Err(
+            AppError::conflict(format!("Player with name {name} already exists."))
+                .code(ErrorCode::NameTaken),
+        );
     }
     Ok(())
 }
@@ -96,7 +97,9 @@ async fn add_player(
         .execute(|game| {
             require_unused_name(game, &req.name)?;
             if game.included_role_names.is_empty() {
-                return Err(AppError::bad_request("No roles to assign"));
+                return Err(
+                    AppError::bad_request("No roles to assign").code(ErrorCode::NoRolesLeft)
+                );
             }
             let script = game
                 .get_script()
@@ -117,6 +120,7 @@ async fn add_player(
                      status effect.",
                     game.included_role_names.join(", ")
                 ))
+                .code(ErrorCode::NoRolesLeft)
             })?;
             Ok(Some(EventPayload::PlayerAdded {
                 player_name: req.name.clone(),
@@ -159,6 +163,7 @@ async fn add_player_as_traveler(
                 .find(|t| t.name == req.traveler)
                 .ok_or_else(|| {
                     AppError::not_found(format!("Traveler not found or in game: {}", req.traveler))
+                        .code(ErrorCode::CharacterNotFound)
                 })?;
             Ok::<_, AppError>(Some(EventPayload::TravelerAdded {
                 player_name: req.name.clone(),
@@ -210,6 +215,9 @@ async fn get_player_role(
         let game = state.manager.get_state().await?;
         if game.should_reveal_roles {
             let mut player = to_out(&game, &name)?;
+            // The player isn't told that they are the Drunk or drunk.
+            player.true_character = player.character.name.clone();
+            player.impairments.clear();
             // A Lunatic believes they are the Demon, evil team included.
             if get_player_or_404(&game, &name)?.has_effect(IS_THE_LUNATIC) {
                 player.alignment = player.character.alignment;
@@ -222,7 +230,8 @@ async fn get_player_role(
                 ROLE_REVEAL_TIMEOUT_ATTEMPTS as f64 * (POLLING_INTERVAL_MS as f64 / 1000.0);
             return Err(AppError::timeout(format!(
                 "Role reveal timed out after {timeout_seconds}s. Check if roles are set to be revealed."
-            )));
+            ))
+            .code(ErrorCode::RolesNotRevealed));
         }
         tokio::time::sleep(Duration::from_millis(POLLING_INTERVAL_MS)).await;
     }
@@ -432,6 +441,7 @@ async fn set_character(
             let player = get_player_or_404(game, &req.name)?;
             let character = game.get_character(&req.character).ok_or_else(|| {
                 AppError::not_found(format!("Character not found: {}", req.character))
+                    .code(ErrorCode::CharacterNotFound)
             })?;
             if game.is_traveler(player) {
                 return Err(AppError::bad_request(format!(

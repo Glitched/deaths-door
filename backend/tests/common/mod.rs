@@ -1,5 +1,8 @@
 //! Shared helpers for API integration tests.
 
+// Each test file compiles this on its own and uses only some of it.
+#![allow(dead_code)]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;

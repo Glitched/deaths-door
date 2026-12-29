@@ -151,7 +151,24 @@ pub struct DayRecord {
     /// Players who died since dawn, by day or by night.
     pub deaths: Vec<PlayerId>,
     /// Characters players stopped being since dawn.
-    pub former_characters: Vec<String>,
+    pub former_characters: Vec<(PlayerId, String)>,
+    /// Players whose death the town learned of since dawn, including those who
+    /// died the night before.
+    pub learned_deaths: Vec<PlayerId>,
+    /// Demons who voted in a nomination, and Minions who made one. Recorded at
+    /// the time, since players can change character before the abilities that
+    /// ask about it.
+    pub demon_voters: Vec<PlayerId>,
+    pub minion_nominators: Vec<PlayerId>,
+}
+
+/// What a player was shown at night, if the storyteller recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownRecord {
+    pub night: u32,
+    pub step: String,
+    pub players: Vec<PlayerId>,
+    pub shown: String,
 }
 
 /// What dawn cleared, so stepping back into the night can restore it.
@@ -233,7 +250,18 @@ impl PlayerState {
                 && !has(|e| e == "Sober & Healthy"))
     }
 
-    fn acts_as(&self, character_name: &str) -> bool {
+    /// What the player's vote counts for: three with the Bureaucrat's
+    /// reminder, and against with the Thief's.
+    fn vote_weight(&self) -> i64 {
+        let size = if self.has_effect("3 Votes") { 3 } else { 1 };
+        if self.has_effect("Negative Vote") {
+            -size
+        } else {
+            size
+        }
+    }
+
+    pub(crate) fn acts_as(&self, character_name: &str) -> bool {
         normalize(self.acting_character()) == normalize(character_name)
     }
 }
@@ -275,12 +303,16 @@ pub struct GameState {
     /// occupied block; cleared on day/night transitions and manual block changes.
     pub tied_votes: Option<u32>,
     pub day: DayRecord,
+    pub shown: Vec<ShownRecord>,
     /// Set at dawn, dropped once night falls.
     pub before_dawn: Option<BeforeDawn>,
     /// Which team won ("good"/"evil"), once the storyteller has ended the game
     /// via `POST /game/end`. `None` while the game is running.
     pub winner: Option<String>,
     pub version: i64,
+    /// The latest event. Unlike `version` it is never reused after a rewind, so
+    /// it identifies this exact state of the game.
+    pub last_event: Uuid,
 }
 
 /// What setting the night-step bookmark does to the day cycle.
@@ -322,9 +354,11 @@ impl GameState {
             exiles: Vec::new(),
             tied_votes: None,
             day: DayRecord::default(),
+            shown: Vec::new(),
             before_dawn: None,
             winner: None,
             version: 0,
+            last_event: Uuid::nil(),
         }
     }
 
@@ -509,6 +543,10 @@ impl GameState {
             name: player.name.clone(),
             character,
             alignment,
+            true_character: self
+                .true_character(player)
+                .map_or_else(|| player.character_name.clone(), |c| c.name.clone()),
+            impairments: self.impairments(player),
             is_alive: player.is_alive,
             secretly_alive: player.secretly_alive,
             has_used_dead_vote: player.has_used_dead_vote,
@@ -619,6 +657,20 @@ impl GameState {
             })
             .map(|p| p.name.clone())
             .collect()
+    }
+
+    /// Count the votes of `voters`, with the Bureaucrat's and Thief's reminders
+    /// applied. Abilities don't affect support for an exile.
+    pub fn count_votes(&self, voters: &[String], is_exile: bool) -> u32 {
+        if is_exile {
+            return voters.len() as u32;
+        }
+        let total: i64 = voters
+            .iter()
+            .filter_map(|name| self.get_player(name))
+            .map(PlayerState::vote_weight)
+            .sum();
+        total.max(0) as u32
     }
 
     /// Whether a player has already been nominated today (each player may be
@@ -757,7 +809,7 @@ impl GameState {
 
     // --- Night steps ---
 
-    pub fn get_night_steps(&self) -> Vec<NightStep> {
+    pub fn get_night_steps(&self) -> Vec<&'static NightStep> {
         let Some(script) = self.get_script() else {
             return Vec::new();
         };
@@ -768,21 +820,31 @@ impl GameState {
         };
         steps
             .iter()
-            .filter(|step| self.is_step_active(step))
-            .cloned()
+            .filter(|step| {
+                step.always_show
+                    || !self.step_holders(step).is_empty()
+                    || (step.show_when_changed
+                        && (self.day.former_characters.iter()).any(|(_, c)| c == &step.name))
+            })
             .collect()
     }
 
-    fn is_step_active(&self, step: &NightStep) -> bool {
-        step.always_show
-            || self.players.iter().any(|p| {
+    /// The players whose character this step is for.
+    pub(crate) fn step_holders(&self, step: &NightStep) -> Vec<&PlayerState> {
+        self.players
+            .iter()
+            .filter(|p| {
                 p.acts_as(&step.name)
                     && (p.is_truly_alive()
                         // A dead Minion that kept its ability (Vigormortis).
                         || p.has_effect("Has Ability")
-                        || (step.show_when_dead && self.day.deaths.contains(&p.id)))
+                        || (step.show_when_dead
+                            && (self.day.deaths.contains(&p.id)
+                                // Acts the night after learning of their death.
+                                || (p.acts_as("Moonchild")
+                                    && self.day.learned_deaths.contains(&p.id)))))
             })
-            || (step.show_when_changed && self.day.former_characters.contains(&step.name))
+            .collect()
     }
 
     // --- Status effects ---

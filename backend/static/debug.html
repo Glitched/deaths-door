@@ -264,11 +264,14 @@
           <button class="tab" data-view="events">Events</button>
           <button class="tab" data-view="raw">Raw</button>
           <span class="grow"></span>
+          <button id="undoBtn" style="font-size:0.75rem">↶ Undo</button>
+          <button id="redoBtn" style="font-size:0.75rem" disabled>↷ Redo</button>
           <button id="refreshEventsBtn" class="muted" style="font-size:0.75rem">↻</button>
         </div>
 
         <div class="view" id="view-state">
           <div class="stateline" id="stateLine">Waiting for first frame…</div>
+          <div class="stateline" id="cardLine"></div>
           <div class="players" id="playersEl"></div>
           <h2 style="margin-top:1.2rem">Night steps <span class="muted" id="phaseLabel"></span></h2>
           <div class="steps" id="stepsEl"></div>
@@ -375,6 +378,43 @@
       function esc(v) {
         return String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
       }
+      // The current night step: who to wake, and what to show them.
+      function describeStep() {
+        const step = (state.night_steps || []).find((s) => s.name === state.current_night_step);
+        if (!step) return "";
+        if (step.skip) return `🃏 skip: ${esc(step.skip)}`;
+        const lines = [];
+        if (step.wake.length) lines.push(`👁 wake <b>${esc(step.wake.join(", "))}</b>`);
+        if (step.missing) lines.push(`⚠️ ${esc(step.missing)}`);
+        for (const c of step.cards) {
+          const t = c.truth;
+          const chars = (list) => list.map((x) => x.name).join(", ");
+          const picks = (list) => list.map((x) => `${x.player} (${x.because})`).join(", ");
+          const answer = {
+            number: () => t.value,
+            yes_no: () => (t.value ? "yes" : "no"),
+            one_of_players: () => `${t.character ? t.character.name : "a character you choose"}: ${t.players.join(" or ")}${t.add_players ? ` + ${t.add_players} of your choice` : ""}`,
+            none_in_play: () => `no ${t.category} in play`,
+            player_characters: () => t.entries.map((e) => `${e.player} is the ${e.character.name}`).join(", "),
+            characters: () => chars(t.characters),
+            minion_info: () => `demon ${t.demons.join(", ")}; minions ${t.minions.join(", ")}`,
+            demon_info: () => `minions ${t.minions.join(", ")}; bluffs ${chars(t.bluffs)}${t.lunatics.length ? `; lunatic ${t.lunatics.join(", ")}` : ""}`,
+            new_character: () => `${t.character.name} (${t.alignment})`,
+            yes_if_picked: () => `yes for ${picks(t.yes)}${t.maybe.length ? `; maybe for ${picks(t.maybe)}` : ""}`,
+            grimoire: () => "the Grimoire",
+            you_decide: () => t.instruction,
+          }[t.type]();
+          const lie = { may_be_false: "you may lie", must_be_false: "you must lie" }[c.honesty];
+          const options = lie && t.can_show ? `; can show ${t.can_show.join(", ")}` : "";
+          const before = c.previously_shown.length ? ` · before: ${c.previously_shown.map((s) => `night ${s.night}: ${s.shown}`).join(", ")}` : "";
+          lines.push(
+            `🃏 ${esc(c.title)}: <b>${esc(answer)}</b>` +
+              (lie ? ` · 🎭 <b>${lie}</b> (${esc(c.reasons.join("; ") + options)})` : "") +
+              esc(before),
+          );
+        }
+        return lines.join("<br>");
+      }
       function renderState() {
         if (!state) return;
         const alive = state.living_player_count ?? 0;
@@ -384,13 +424,15 @@
           `<b>${esc(state.script_name || "?")}</b> · ${state.phase === "day" ? `☀️ day ${state.day_number}` : `🌙 ${state.is_first_night ? "first night" : "night"}`} ` +
           `· step <b>${esc(state.current_night_step || "—")}</b> · <b>${alive}</b>/${total} alive ` +
           `· ${state.execution_threshold ?? "?"} to execute · roles ${state.should_reveal_roles ? "revealed" : "hidden"} ` +
-          (state.vote_in_progress ? `· 🗳 <b>${esc(state.vote_in_progress.player_name)}</b>: ${state.vote_in_progress.voters.length} votes ` : "") +
+          (state.vote_in_progress ? `· 🗳 <b>${esc(state.vote_in_progress.player_name)}</b>: ${state.vote_in_progress.votes}/${state.vote_in_progress.votes_needed} votes ` : "") +
           (state.chopping_block ? `· 🪓 <b>${esc(state.chopping_block.player_name)}</b> on the block ` : "") +
           ((state.deaths_to_announce || []).length ? `· 📣 to announce: <b>${esc(state.deaths_to_announce.join(", "))}</b> ` : "") +
           (state.winner ? `· 🏆 <b>${esc(state.winner)}</b> wins ` : state.game_over_hint ? `· ⚠️ ${esc(state.game_over_hint)} ` : "") +
           (state.storyteller_note ? `· 📌 ${esc(state.storyteller_note)} ` : "") +
           (state.active_effect ? `· ✨ <b>${esc(state.active_effect.scene)}</b> playing ` : "") +
           `· ⏱ ${t.seconds ?? "?"}s ${t.is_running ? "▶" : "⏸"}`;
+        $("cardLine").innerHTML = state.phase === "night" ? describeStep() : "";
+        $("redoBtn").disabled = !state.can_redo;
         renderDayControls();
 
         // Stateful toggle buttons double as live indicators of current state.
@@ -528,7 +570,7 @@
           tr.append(td);
           const actTd = el("td", { className: "evactions" });
           const rw = el("button", { textContent: "Rewind", title: `Rewind to v${ev.version}` });
-          rw.onclick = () => { if (confirm(`Rewind to v${ev.version}? Destroys later events.`)) act(`Rewound to v${ev.version}`, () => api("POST", "/game/rewind", { to_version: ev.version })); };
+          rw.onclick = () => { if (confirm(`Rewind to v${ev.version}? Redo brings the later events back.`)) act(`Rewound to v${ev.version}`, () => api("POST", "/game/rewind", { to_version: ev.version })); };
           const fk = el("button", { textContent: "Fork" });
           fk.onclick = () => act(`Forked from v${ev.version}`, () => api("POST", "/game/fork", { from_version: ev.version }));
           actTd.append(rw, fk);
@@ -575,7 +617,7 @@
       $("voteCancelBtn").onclick = () => act("Cancel vote", () => api("POST", "/game/vote/cancel"));
 
       // The vote widget doubles as the tally: eligible voters render as
-      // toggle chips, and every click posts the full selection.
+      // toggle chips, and every click raises or lowers one hand.
       function renderDayControls() {
         const next = (state?.deaths_to_announce || [])[0];
         $("announceBtn").textContent = `📣 Announce: ${next || "—"}`;
@@ -585,7 +627,7 @@
         $("judgeRuling").hidden = !state?.judge_available || !!v?.is_exile;
         if ($("judgeRuling").hidden) $("judgeRuling").value = "";
         if (!v) return;
-        $("voteLabel").textContent = `${v.player_name}: ${v.voters.length}`;
+        $("voteLabel").textContent = `${v.player_name}: ${v.votes} of ${v.votes_needed}`;
         const box = $("voteVoters");
         box.replaceChildren();
         for (const name of state.eligible_voters || []) {
@@ -593,8 +635,7 @@
           const b = el("button", { textContent: (selected ? "✓ " : "") + name });
           if (selected) b.classList.add("primary");
           b.onclick = () => {
-            const voters = selected ? v.voters.filter((n) => n !== name) : [...v.voters, name];
-            act(`Voters: ${voters.length}`, () => api("POST", "/game/vote/voters", { voters }));
+            act(`${name}: ${selected ? "hand down" : "hand up"}`, () => api("POST", "/game/vote/voter", { player_name: name, voting: !selected }));
           };
           box.append(b);
         }
@@ -612,6 +653,8 @@
         b.onclick = () => act(`Timer ${b.dataset.add}s`, () => api("GET", `/timer/add/${b.dataset.add}`)));
 
       $("refreshEventsBtn").onclick = loadHistory;
+      $("undoBtn").onclick = () => act("Undone", () => api("POST", "/game/undo"));
+      $("redoBtn").onclick = () => act("Redone", () => api("POST", "/game/redo"));
 
       // Role pool: checkbox grid populated from the script's full catalog.
       async function refreshRoleChecks() {
