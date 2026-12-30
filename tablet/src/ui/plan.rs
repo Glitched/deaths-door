@@ -277,11 +277,12 @@ impl Bag {
             .collect()
     }
 
-    /// The good characters nobody has, for the Demon to claim.
+    /// The good characters nobody has, for the Demon to claim. Nobody can
+    /// claim to be the Drunk or the Lunatic, who don't know that they are.
     pub fn free(&self, cast: &'static [Character]) -> Vec<&'static Character> {
         let believed = |name: &String| self.believes.values().any(|b| b == name);
         cast.iter()
-            .filter(|c| matches!(kind(cast, &c.name), Some(0 | 1)))
+            .filter(|c| c.is_dealt() && matches!(kind(cast, &c.name), Some(0 | 1)))
             .filter(|c| !self.characters.contains(&c.name) && !believed(&c.name))
             .collect()
     }

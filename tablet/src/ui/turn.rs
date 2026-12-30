@@ -204,6 +204,17 @@ pub fn short(reminder: &str) -> String {
     }
 }
 
+/// A reminder's name without its character, unless that leaves too little.
+pub fn brief(reminder: &str) -> String {
+    let short = short(reminder);
+    match reminder.split_once("'s ") {
+        Some((whose, _)) if !short.contains(' ') => {
+            polish(&format!("{whose}'s {}", short.to_lowercase()))
+        }
+        _ => short,
+    }
+}
+
 /// Real quotation marks, and the spelling the rest of the screen uses.
 pub fn polish(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -245,7 +256,8 @@ pub fn character(game: &GameStateBase, name: &str) -> Option<CharacterOut> {
     script.get_any(name).map(|c| c.to_out())
 }
 
-/// Characters to choose from: for bluffs, the good ones nobody is.
+/// Characters to choose from: for bluffs, the good ones nobody is and somebody
+/// could claim to be, which leaves out the Drunk and the Lunatic.
 pub fn characters(game: &GameStateBase, edit: Edit) -> Vec<CharacterOut> {
     let Some(script) = get_script_by_name(&game.script_name) else {
         return Vec::new();
@@ -254,10 +266,12 @@ pub fn characters(game: &GameStateBase, edit: Edit) -> Vec<CharacterOut> {
         let mut players = game.players.iter();
         players.any(|p| p.true_character == name || p.character.name == name)
     };
-    let all = script.characters.iter().map(|c| c.to_out());
+    let all = script.characters.iter();
     match edit {
-        Edit::Character => all.collect(),
+        Edit::Character => all.map(|c| c.to_out()).collect(),
         Edit::Bluffs => all
+            .filter(|c| c.is_dealt())
+            .map(|c| c.to_out())
             .filter(|c| c.alignment == Alignment::Good && !held(&c.name))
             .collect(),
     }
@@ -1357,6 +1371,14 @@ pub(super) fn pictures(characters: Vec<CharacterOut>, icon: f32, size: f32, gap:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reminders_say_enough_on_their_own() {
+        assert_eq!(brief("Fortune Teller's Red Herring"), "Red herring");
+        assert_eq!(brief("Butler's Master"), "Butler’s master");
+        assert_eq!(brief("No Ability"), "No ability");
+        assert_eq!(brief("Is the Demon"), "Is the Demon");
+    }
 
     #[test]
     fn reminders_are_shortened() {

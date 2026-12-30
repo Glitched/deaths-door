@@ -9,7 +9,7 @@ use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::GameStateBase;
 use deaths_door::scripts::get_script_by_name;
 use deaths_door::status_effect::{Expiry, PlayerId};
-use gpui::{Context, Div, FontWeight, StatefulInteractiveElement, Window, div, prelude::*};
+use gpui::{Context, Div, FontWeight, StatefulInteractiveElement, Window, div, prelude::*, rgba};
 
 use super::characters::Cell;
 use super::circle::{self, Layout};
@@ -17,10 +17,10 @@ use super::compose::Compose;
 use super::night::sets_up;
 use super::play::Shot;
 use super::theme::{
-    BRIGHT, EVIL, GOLD, MUTED, TEXT, WARNING, WHITE, fit, headline, in_rows, line, prose, u,
+    self, BRIGHT, EVIL, GOLD, MUTED, TEXT, WARNING, WHITE, fit, headline, in_rows, line, prose, u,
 };
 use super::today::{Page, known_alive};
-use super::turn::{self, Edit, polish, short};
+use super::turn::{self, Edit, brief, polish, short};
 use super::{Act, App, marks};
 
 /// They are told they are something else.
@@ -385,26 +385,21 @@ impl App {
 
     fn render_reminders(&self, game: &GameStateBase, player: &PlayerOut) -> Div {
         // Where each one on them comes from, and when it ends.
-        let about: Vec<String> = player
-            .reminders
-            .iter()
-            .filter_map(|r| {
-                let from = r.source.as_ref().filter(|s| **s != player.name)?;
-                let until = match r.expires {
-                    Some(Expiry::Dusk) => " until dusk",
-                    Some(Expiry::Dawn) => " until dawn",
-                    None => "",
-                };
-                Some(format!("{} by {from}{until}", polish(&r.name)))
-            })
-            .collect();
+        let about = player.reminders.iter().filter_map(|r| {
+            let from = r.source.as_ref().filter(|s| **s != player.name)?;
+            let until = match r.expires {
+                Some(Expiry::Dusk) => " until dusk",
+                Some(Expiry::Dawn) => " until dawn",
+                None => "",
+            };
+            let about = format!("{} by {from}{until}", brief(&r.name));
+            Some(line(about, 18., theme::effect(&r.name)))
+        });
         let chips = likely(game, player).into_iter().map(|name| {
             let on = player.status_effects.contains(&name);
-            let text = line(brief(&name), 20., if on { GOLD } else { TEXT });
-            self.option(Act::Reminder(name), on)
+            self.effect(&name, brief(&name), 20., on)
                 .h(u(60.))
                 .px(u(15.))
-                .child(text)
         });
         let chips: Vec<Div> = chips.collect();
         let more = self.button(Act::Leaf(Leaf::Reminders)).h(u(60.));
@@ -419,7 +414,7 @@ impl App {
                     .flex()
                     .gap(u(20.))
                     .child(line("Reminders", 18., MUTED))
-                    .child(line(about.join(", "), 18., WARNING)),
+                    .children(about),
             )
             .child(
                 div()
@@ -469,6 +464,15 @@ impl App {
             .child(line("What they chose or learned", 18., MUTED))
             .children(rows)
             .children(nothing.map(|nothing| line(nothing, 24., BRIGHT)))
+    }
+
+    /// A button that puts a reminder on the player or takes it off, lit in the
+    /// reminder's colour while they have it.
+    fn effect(&self, reminder: &str, text: String, size: f32, on: bool) -> Div {
+        let color = theme::effect(reminder);
+        self.button(Act::Reminder(reminder.into()))
+            .when(on, |b| b.bg(rgba(color << 8 | 0x38)))
+            .child(line(text, size, if on { color } else { TEXT }).line_height(u(size * 1.3)))
     }
 
     /// Characters or reminders to choose from.
@@ -552,11 +556,10 @@ impl App {
             let text = short(&name);
             let size = fit(&text, 20., 206., window);
             let from_size = fit(&from, 16., 206., window);
-            self.option(Act::Reminder(name), on)
+            self.effect(&name, text, size, on)
                 .flex_col()
                 .w(u(221.))
                 .h(u(64.))
-                .child(line(text, size, if on { GOLD } else { TEXT }).line_height(u(26.)))
                 .child(line(from, from_size, MUTED).line_height(u(21.)))
         });
         let rows = in_rows(3, all.collect());
@@ -610,31 +613,7 @@ fn every_reminder(game: &GameStateBase) -> Vec<(String, String)> {
     all.into_iter().map(|(name, by)| (name, from(by))).collect()
 }
 
-/// A reminder's name without its character, unless that leaves too little.
-fn brief(reminder: &str) -> String {
-    let short = short(reminder);
-    match reminder.split_once("'s ") {
-        Some((whose, _)) if !short.contains(' ') => {
-            polish(&format!("{whose}'s {}", short.to_lowercase()))
-        }
-        _ => short,
-    }
-}
-
 /// These have a control of their own on the sheet.
 fn unhelpful(reminder: &str) -> bool {
     ["Dead", "Is the Drunk", "Is the Lunatic"].contains(&reminder)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reminders_say_enough_on_their_own() {
-        assert_eq!(brief("Fortune Teller's Red Herring"), "Red herring");
-        assert_eq!(brief("Butler's Master"), "Butler’s master");
-        assert_eq!(brief("No Ability"), "No ability");
-        assert_eq!(brief("Is the Demon"), "Is the Demon");
-    }
 }

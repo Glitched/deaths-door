@@ -9,6 +9,7 @@ use gpui::{Div, FontWeight, IntoElement, RenderImage, Window, div, img, prelude:
 use super::marks::{self, Oval, Pointing};
 use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, line, u};
 use super::touch::Targets;
+use super::turn::{brief, polish};
 use super::{Act, icons::Icons};
 
 /// How seats are laid out in an area, in design units.
@@ -189,8 +190,12 @@ pub struct Seat {
     pub icon: Option<Arc<RenderImage>>,
     pub evil: bool,
     pub note: String,
-    /// The note isn't a reminder but something to know, so it is quieter.
+    /// The note is only something to know, so it is quieter.
     pub quiet_note: bool,
+    /// Reminders, on screens where it is safe to show them.
+    pub effects: Vec<String>,
+    /// Show every reminder by its whole name, however small that gets.
+    pub whole: bool,
     pub dead: bool,
     pub chosen: bool,
     /// Up for a vote.
@@ -254,6 +259,7 @@ pub fn seats(
 }
 
 fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
+    let (notes, note_size) = notes(&seat, layout, window);
     // Without characters in between, neighbours leave a little more room.
     let more = if seat.character.is_none() { 18. } else { 0. };
     let (name, size) = shorten(&seat.name, layout, layout.name_width + more, window);
@@ -336,21 +342,21 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
             })
             .child(character)
     });
-    let note_size = fit(&seat.note, layout.small, layout.touch[0] + 16., window);
+    let notes = notes.into_iter().map(|(text, color)| {
+        let quiet = seat.quiet_note && color == MUTED;
+        div()
+            .text_color(rgb(color))
+            .when(!quiet, |note| note.font_weight(FontWeight::SEMIBOLD))
+            .child(text)
+    });
     let note = small(layout)
         // Clear of the ring, where no character comes between.
         .when(alone, |note| note.mt(u(6.)))
         .text_size(u(note_size))
-        .text_color(rgb(match (seat.nominated, seat.quiet_note) {
-            (true, _) => theme::WARNING,
-            _ if seat.barred => SPENT,
-            (_, true) => MUTED,
-            _ => WHITE,
-        }))
-        .when(!seat.quiet_note, |note| {
-            note.font_weight(FontWeight::SEMIBOLD)
-        })
-        .child(seat.note);
+        .flex()
+        .gap(u(5.))
+        .when(seat.barred, |note| note.opacity(0.5))
+        .children(notes);
     div()
         .w(u(200.))
         .flex()
@@ -367,6 +373,44 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
         .child(name)
         .children(character)
         .child(note)
+}
+
+/// What goes under a name, each part with its colour, and the size it fits at.
+/// What doesn't fit is counted, in the colour of the first left out.
+fn notes(seat: &Seat, layout: &Layout, window: &Window) -> (Vec<(String, u32)>, f32) {
+    let color = match (seat.nominated, seat.quiet_note) {
+        (true, _) => theme::WARNING,
+        (_, true) => MUTED,
+        _ => WHITE,
+    };
+    let note = (!seat.note.is_empty()).then(|| (seat.note.clone(), color));
+    let effects = seat.effects.iter().map(|name| {
+        let text = if seat.whole {
+            polish(name)
+        } else {
+            brief(name)
+        };
+        (text, theme::effect(name))
+    });
+    let all: Vec<(String, u32)> = note.into_iter().chain(effects).collect();
+    let room = layout.touch[0] + 16.;
+    let mut parts = Vec::new();
+    let mut size = layout.small;
+    for shown in (1..=all.len()).rev() {
+        parts = all[..shown].to_vec();
+        for (text, _) in &mut parts[..shown - 1] {
+            text.push(',');
+        }
+        if let Some((_, color)) = all.get(shown) {
+            parts.push((format!("+{}", all.len() - shown), *color));
+        }
+        let texts: Vec<&str> = parts.iter().map(|(text, _)| text.as_str()).collect();
+        size = fit(&texts.join(" "), layout.small, room, window);
+        if seat.whole || size >= layout.small * 0.8 {
+            break;
+        }
+    }
+    (parts, size)
 }
 
 /// A name and its size. One too long to read when it is made to fit is cut.

@@ -95,6 +95,17 @@ fn filling_always_makes_a_bag_that_can_be_dealt() {
 }
 
 #[test]
+fn nobody_can_claim_to_be_the_drunk_or_the_lunatic() {
+    for script in ScriptName::ALL {
+        let cast = cast(script);
+        let bag = Bag::default();
+        let free: Vec<&str> = bag.free(cast).iter().map(|c| c.name.as_str()).collect();
+        assert!(!free.is_empty());
+        assert!(!free.contains(&"Drunk") && !free.contains(&"Lunatic"));
+    }
+}
+
+#[test]
 fn filling_keeps_what_was_chosen() {
     let cast = cast(TB);
     for _ in 0..60 {

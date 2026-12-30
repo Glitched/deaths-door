@@ -149,12 +149,9 @@ impl App {
         for (seat, player) in seats.iter_mut().zip(&state.base.players) {
             seat.act = None;
             // The Spy sees every reminder, by its whole name.
-            let reminders: Vec<String> = player
-                .reminders
-                .iter()
-                .map(|r| turn::polish(&r.name))
-                .collect();
-            seat.note = reminders.join(", ");
+            seat.note.clear();
+            seat.effects = player.reminders.iter().map(|r| r.name.clone()).collect();
+            seat.whole = true;
         }
         let layout = Layout::stage(seats.len());
         div().size_full().relative().child(

@@ -39,6 +39,26 @@ pub const MAIN: u32 = 0xa00d0a;
 pub const MAIN_PRESSED: u32 = 0xc81712;
 pub const OUTLINE: u32 = 0x96504a;
 
+const POISON: u32 = 0x7ddc55;
+const WINE: u32 = 0xb990ff;
+const SHIELD: u32 = 0x55dfc9;
+const SPELL: u32 = 0xff86cc;
+const GONE: u32 = 0xb4b8bc;
+const KNOWN: u32 = 0x7fb8ff;
+
+/// A reminder's colour, by what it does to the player. Never red or gold,
+/// which mean evil and chosen.
+pub fn effect(reminder: &str) -> u32 {
+    match reminder {
+        "Poisoned" => POISON,
+        _ if reminder.contains("Drunk") => WINE,
+        "Safe" | "Cannot die" | "Survives Execution" | "Alive" | "Sober & Healthy" => SHIELD,
+        "Cursed" | "Mad" => SPELL,
+        "No Ability" | "Once" | "Dead" | "Died Today" => GONE,
+        _ => KNOWN,
+    }
+}
+
 const BOOK: &str = "Spectral";
 const TITLE_FACE: &str = "IM FELL Double Pica";
 
@@ -284,4 +304,33 @@ pub fn victory(text: impl Into<SharedString>, size: f32, evil: bool) -> Div {
 pub fn headline(text: impl Into<SharedString>, size: f32) -> Div {
     let name = div().flex_none().h(u(96.)).flex().items_end();
     name.child(blood(text, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminders_are_coloured_by_what_they_do() {
+        assert_eq!(effect("Poisoned"), POISON);
+        for drunk in ["Drunk", "Drunk 2", "Everyone Is Drunk Until Dusk"] {
+            assert_eq!(effect(drunk), WINE);
+        }
+        assert_eq!(effect("Safe"), SHIELD);
+        assert_eq!(effect("Washerwoman's Townsfolk"), KNOWN);
+    }
+
+    #[test]
+    fn every_reminder_named_here_exists() {
+        use deaths_door::script_name::ScriptName;
+        let scripts = ScriptName::ALL.map(super::super::plan::cast);
+        let theirs = scripts.iter().flat_map(|cast| cast.iter());
+        let names: Vec<&String> = theirs.flat_map(|c| &c.status_effects).collect();
+        for name in ["Cannot die", "Survives Execution", "Alive", "Cursed", "Mad"] {
+            assert!(names.iter().any(|n| *n == name), "{name}");
+        }
+        for name in ["No Ability", "Once", "Died Today", "Safe", "Poisoned"] {
+            assert!(names.iter().any(|n| *n == name), "{name}");
+        }
+    }
 }

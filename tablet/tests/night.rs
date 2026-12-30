@@ -7,7 +7,9 @@ use deaths_door::alignment::Alignment;
 use deaths_door::night_info::NightStepOut;
 use deaths_door::routes::game::GameStateBase;
 use deaths_door::scripts::get_script_by_name;
-use deaths_door_tablet::ui::turn::{Answer, Draft, Face, Part, Picks, Turn, basis, picked};
+use deaths_door_tablet::ui::turn::{
+    Answer, Draft, Edit, Face, Part, Picks, Turn, basis, characters, picked,
+};
 use serde_json::json;
 
 fn step<'a>(game: &'a GameStateBase, name: &str) -> &'a NightStepOut {
@@ -446,4 +448,23 @@ fn nobody_can_be_chosen_against_the_rules() {
     let game = table.game();
     let turn = Turn::new(&game, step(&game, "Professor"), &choosing(&game, &["Ann"]));
     assert!(turn.takes(&"Ann".into()) && !turn.takes(&"Bo".into()));
+}
+
+#[test]
+fn bluffs_are_characters_somebody_could_claim_to_be() {
+    let players = [
+        ("Ann", "Imp"),
+        ("Bo", "Chef"),
+        ("Cy", "Saint"),
+        ("Di", "Baron"),
+        ("Ed", "Monk"),
+    ];
+    let game = Table::new("bluffs", "trouble_brewing", &players, true).game();
+    let bluffs = characters(&game, Edit::Bluffs);
+    let bluffs: Vec<&str> = bluffs.iter().map(|c| c.name.as_str()).collect();
+    assert!(bluffs.contains(&"Mayor") && bluffs.contains(&"Recluse"));
+    // Taken, evil, or unaware of who they are.
+    for out in ["Chef", "Saint", "Spy", "Drunk"] {
+        assert!(!bluffs.contains(&out), "{out}");
+    }
 }

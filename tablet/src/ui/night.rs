@@ -131,7 +131,8 @@ impl App {
                     character: Some(polish(&player.true_character)),
                     icon: self.icon(&icon, tone, Scale::Seat, cx),
                     evil,
-                    note: notes(game, player),
+                    note: died(game, player).unwrap_or_default().into(),
+                    effects: effects(player),
                     dead: !player.is_alive,
                     pressed: self.pressed(&act),
                     act: Some(act),
@@ -447,7 +448,11 @@ impl App {
                 .justify_between()
                 .child(
                     div()
-                        .child(line(short(&mark.reminder), 18., MUTED))
+                        .child(line(
+                            short(&mark.reminder),
+                            18.,
+                            theme::effect(&mark.reminder),
+                        ))
                         .child(line(on, 28., if mark.active { GOLD } else { WHITE })),
                 )
                 .children(button.map(|text| {
@@ -772,31 +777,29 @@ pub(super) fn sets_up(reminder: &str) -> bool {
     of.iter().any(|of| reminder.starts_with(of))
 }
 
-/// Reminders under a name. How they died comes first, then what changes their
-/// answers. Those that only set up a card are left out: its own step shows them.
-fn notes(game: &GameStateBase, player: &PlayerOut) -> String {
-    let died = (!player.is_alive).then(|| {
-        let tonight = game.deaths_to_announce.contains(&player.name);
-        match (player.secretly_alive, tonight) {
-            (true, _) => "Secretly alive",
-            (_, true) => "Died tonight",
-            _ => "Dead",
-        }
-    });
+/// How a dead player died, as far as the storyteller cares.
+fn died(game: &GameStateBase, player: &PlayerOut) -> Option<&'static str> {
+    let tonight = game.deaths_to_announce.contains(&player.name);
+    (!player.is_alive).then_some(match (player.secretly_alive, tonight) {
+        (true, _) => "Secretly alive",
+        (_, true) => "Died tonight",
+        _ => "Dead",
+    })
+}
+
+/// The reminders to show under a name, those that change their answers first
+/// and those that only set up a card last.
+fn effects(player: &PlayerOut) -> Vec<String> {
     // Who really is the Drunk is said by their character.
-    let hidden = ["Is the Drunk", "Is the Lunatic", "Dead"];
-    let reminders = player.reminders.iter().map(|r| r.name.as_str());
-    let mut reminders: Vec<&str> = reminders
-        .filter(|name| !hidden.contains(name) && !sets_up(name))
-        .collect();
-    reminders.sort_by_key(|name| !(*name == "Poisoned" || name.starts_with("Drunk")));
-    let mut notes: Vec<String> = died.map(String::from).into_iter().collect();
-    notes.extend(reminders.into_iter().map(short));
-    notes.dedup();
-    // Neighbours are close in a large game.
-    let room = if game.players.len() > 12 { 1 } else { 2 };
-    match notes.len() {
-        all if all <= room => notes.join(", "),
-        all => format!("{} +{}", notes[0], all - 1),
-    }
+    let said = ["Is the Drunk", "Is the Lunatic", "Dead"];
+    let names = player.reminders.iter().map(|r| r.name.clone());
+    let mut names: Vec<String> = names.filter(|n| !said.contains(&n.as_str())).collect();
+    names.sort_by_key(|name| match name.as_str() {
+        "Poisoned" => 0,
+        name if name.starts_with("Drunk") => 0,
+        name if sets_up(name) => 2,
+        _ => 1,
+    });
+    names.dedup();
+    names
 }

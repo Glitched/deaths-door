@@ -42,7 +42,8 @@ impl App {
         let bluffs = needs_bluffs(players);
         // Known before the bag is full, so that nothing moves when it is.
         let good = [CharacterType::Townsfolk, CharacterType::Outsider];
-        let good: usize = good.iter().map(|kind| of(cast, *kind).len()).sum();
+        let good = good.iter().flat_map(|kind| of(cast, *kind));
+        let good = good.filter(|c| c.is_dealt()).count();
         let left_over = good.saturating_sub(need[0] + need[1]);
         let rows = if bluffs { left_over.div_ceil(8) } else { 1 };
         // Two rows of bluffs, in small games, need the air between the groups.
