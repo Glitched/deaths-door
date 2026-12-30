@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { apiFetch } from "@/api/client";
+import { apiFetch, apiTell, iconUrl } from "@/api/client";
 import type { PlayerOut } from "@/api/types";
 
 type RevealStep = "select" | "confirm" | "waiting" | "revealed";
@@ -38,9 +38,11 @@ export function RevealPage() {
     setStep("waiting");
     const attempt = async (): Promise<void> => {
       try {
-        const data = await apiFetch<PlayerOut>(`/players/name/${name}`);
+        const data = await apiFetch<PlayerOut>(`/players/name/${encodeURIComponent(name)}`);
         setPlayer(data);
         setStep("revealed");
+        // So that the storyteller knows who has looked.
+        void apiTell("/players/saw_role", { name });
       } catch {
         // Retry — server returns 408 on timeout, keep trying
         setTimeout(attempt, 500);
@@ -125,7 +127,7 @@ export function RevealPage() {
           <div className="animate-in fade-in duration-1000">
             {player.character.icon_path && (
               <img
-                src={`/api/static/icons/${player.character.icon_path}`}
+                src={iconUrl(player.character.icon_path)}
                 alt=""
                 className="w-48 h-48 mx-auto mb-4 grayscale"
               />

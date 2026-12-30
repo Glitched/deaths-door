@@ -4,15 +4,19 @@ use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use deaths_door::app::{AppState, serve};
+use deaths_door::routes::game::GameStateResponse;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
-use crate::link::{self, Update};
+use crate::link::{self, Failure, Request, Update};
 
 /// Where the server listens, unless `PORT` says otherwise.
 pub const DEFAULT_PORT: u16 = 8000;
+
+/// Requests to carry out together, and where the reply goes.
+type Change = (Vec<Request>, Sender<Result<GameStateResponse, Failure>>);
 
 /// Ends when dropped: the server stops and the connection closes.
 pub struct Session {
@@ -21,6 +25,7 @@ pub struct Session {
     /// The port served here, when hosting.
     pub hosting: Option<u16>,
     pub updates: Receiver<Update>,
+    changes: Sender<Change>,
     runtime: Option<Runtime>,
 }
 
@@ -63,12 +68,42 @@ impl Session {
     fn follow(runtime: Runtime, url: String, hosting: Option<u16>) -> Self {
         let (sender, updates) = async_channel::unbounded();
         runtime.spawn(link::follow(url.clone(), sender));
+        let (changes, queue) = async_channel::unbounded::<Change>();
+        let to = url.clone();
+        runtime.spawn(async move {
+            let client = link::client();
+            while let Ok((requests, reply)) = queue.recv().await {
+                let _ = reply.send(link::send(&client, &to, requests).await).await;
+            }
+        });
         Self {
             url,
             hosting,
             updates,
+            changes,
             runtime: Some(runtime),
         }
+    }
+
+    /// Change the game, after every change sent before. Nothing arrives if the
+    /// session ends first.
+    pub fn send(&self, requests: Vec<Request>) -> Receiver<Result<GameStateResponse, Failure>> {
+        let (sender, reply) = async_channel::bounded(1);
+        let _ = self.changes.try_send((requests, sender));
+        reply
+    }
+
+    /// Read something that isn't in the state, such as the journal.
+    pub fn read(&self, path: &'static str) -> Receiver<Result<String, String>> {
+        let (sender, reply) = async_channel::bounded(1);
+        let url = self.url.clone();
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(async move {
+                let read = link::read(&link::client(), &url, path).await;
+                let _ = sender.send(read).await;
+            });
+        }
+        reply
     }
 
     /// The page to open on the TV. `None` when this device isn't on a network.

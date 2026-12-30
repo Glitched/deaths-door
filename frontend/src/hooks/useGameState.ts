@@ -41,6 +41,10 @@ export function useGameState(): GameStateResult {
       eventSource.onerror = () => {
         if (!active) return;
         setStatus("disconnected");
+        // It tries again by itself, unless the server answered with an error.
+        if (eventSource?.readyState === EventSource.CLOSED) {
+          setTimeout(() => active && connect(), 3000);
+        }
         if (lastGood.current) {
           setState(lastGood.current);
         }

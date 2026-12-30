@@ -8,13 +8,25 @@ export interface CharacterOut {
   description: string;
   icon_path: string;
   alignment: string;
+  category?: string;
+}
+
+export type DeathCause = "night" | "day" | "executed" | "exiled";
+
+/** When and how a player died: night 2 is the one after day 1. */
+export interface Death {
+  cause: DeathCause;
+  number: number;
 }
 
 export interface PlayerOut {
   name: string;
   character: CharacterOut;
+  /** What they really are, when it isn't what they believe (the Drunk). */
+  true_character?: string;
   alignment: string;
   is_alive: boolean;
+  death?: Death | null;
   has_used_dead_vote: boolean;
   status_effects: string[];
 }
@@ -43,7 +55,14 @@ export interface VoteInProgress {
   votes?: number;
 }
 
+export interface Nomination {
+  player_name: string;
+  nominator?: string | null;
+  votes: number;
+}
+
 export interface GameState {
+  game_id?: string;
   script_name: string;
   players: PlayerOut[];
   living_player_count: number;
@@ -55,6 +74,7 @@ export interface GameState {
   current_night_step: string;
   is_first_night: boolean;
   phase?: "day" | "night";
+  day_number?: number;
   chopping_block: ChoppingBlock | null;
   /** Vote count where nominations tied (the tie stands all day); null otherwise. */
   tied_votes?: number | null;
@@ -63,9 +83,17 @@ export interface GameState {
   vote_in_progress?: VoteInProgress | null;
   /** Night deaths the storyteller hasn't announced yet: secret until then. */
   deaths_to_announce?: string[];
-  nominations_today?: { player_name: string }[];
+  nominations_today?: Nomination[];
+  nominations_closed?: boolean;
+  eligible_voters?: string[];
+  /** Executed today, and what it did to them. */
+  executed_today?: string | null;
+  execution_result?: "died" | "survived" | "appears_dead" | null;
   winner?: string | null;
-  game_over_hint?: string | null;
+  /** Why the game ended. A secret until there is a winner. */
+  game_over?: { winner: string; why: string } | null;
+  /** Whose characters to show after the game, in the order revealed. */
+  revealed_players?: string[];
   active_effect: ActiveEffect | null;
   timer: TimerState;
 }

@@ -1,58 +1,66 @@
-import { useEffect } from "react";
-import { TimerDisplay } from "@/components/timer/TimerDisplay";
-import { PlayerList } from "@/components/players/PlayerList";
-import { ChoppingBlockDisplay } from "@/components/players/ChoppingBlockDisplay";
-import { VoteTallyDisplay } from "@/components/players/VoteTallyDisplay";
-import { WinnerDisplay } from "@/components/players/WinnerDisplay";
+import { useEffect, useState } from "react";
+import type { GameState, PlayerOut } from "@/api/types";
 import { EffectOverlay } from "@/components/effects/EffectOverlay";
+import { Day, Vote } from "@/components/wall/Day";
+import { Ending, News, Over, Title } from "@/components/wall/Moments";
+import { newlyDead, sceneOf } from "@/components/wall/town";
 import { useGameState } from "@/hooks/useGameState";
-import { hideUnannouncedDeaths, isNightPhase } from "@/api/types";
+import "@/components/wall/wall.css";
 
+/** What the last change told the town, which the state itself doesn't say. */
+interface Recent {
+  state: GameState | null;
+  dead: PlayerOut[];
+  timeUp: boolean;
+}
+
+function follow(recent: Recent, state: GameState | null): Recent {
+  const before = recent.state;
+  if (!state || !before) return { state, dead: [], timeUp: false };
+  const day = sceneOf(state) === "day";
+  const dead = newlyDead(before, state);
+  const ranOut = before.timer.is_running && !state.timer.is_running;
+  const nominated = (s: GameState) => s.nominations_today?.length ?? 0;
+  const movedOn = !day || nominated(state) !== nominated(before);
+  return {
+    state,
+    // Deaths announced together are shown together.
+    dead: day ? [...recent.dead, ...dead] : [],
+    timeUp: state.timer.seconds === 0 && !movedOn && (ranOut || recent.timeUp),
+  };
+}
+
+/** The page on the wall, for the whole room: dark at night, the town by day. */
 export function OverlayPage() {
   useEffect(() => { document.title = "Death's Door"; }, []);
-  const { state: gameState, status } = useGameState();
-  const night = gameState ? isNightPhase(gameState) : false;
-  const town = gameState ? hideUnannouncedDeaths(gameState) : null;
+  const { state, status } = useGameState();
+  const [recent, setRecent] = useState<Recent>({ state: null, dead: [], timeUp: false });
+  if (recent.state !== state) setRecent(follow(recent, state));
 
+  const scene = state ? sceneOf(state) : "title";
+  const news = scene === "day" && recent.dead.length > 0;
   return (
-    <div className="min-h-screen bg-black relative">
-      {status === "disconnected" && (
-        <div className="absolute top-4 right-4 w-6 h-6 rounded-full bg-red-500 animate-pulse blur-md shadow-[0_0_20px_8px_rgba(239,68,68,0.5)]" />
+    <div className="wall">
+      {scene !== "dark" && <EffectOverlay effect={state?.active_effect ?? null} />}
+      {scene !== "dark" && (
+        <div className="stage" key={news ? "news" : scene}>
+          {scene === "title" && <Title state={state} />}
+          {news && (
+            <News
+              key={recent.dead.map((p) => p.name).join()}
+              dead={recent.dead}
+              onEnd={() => setRecent((now) => ({ ...now, dead: [] }))}
+            />
+          )}
+          {state && scene === "day" && !news && <Day state={state} timeUp={recent.timeUp} />}
+          {state && scene === "vote" && <Vote state={state} />}
+          {state && scene === "over" && <Over state={state} />}
+          {state && scene === "ending" && <Ending state={state} />}
+        </div>
       )}
-      <EffectOverlay effect={gameState?.active_effect ?? null} />
-      <TimerDisplay timer={gameState?.timer ?? null} />
-      {gameState?.winner && <WinnerDisplay winner={gameState.winner} />}
-      {gameState && town && !night && !gameState.winner && (
-        gameState.vote_in_progress ? (
-          <VoteTallyDisplay
-            vote={gameState.vote_in_progress}
-            executionThreshold={gameState.execution_threshold}
-            exileThreshold={gameState.exile_threshold}
-            block={gameState.chopping_block}
-            tiedVotes={gameState.tied_votes}
-            votesToTakeBlock={gameState.votes_to_take_block}
-          />
-        ) : gameState.chopping_block ? (
-          <ChoppingBlockDisplay
-            block={gameState.chopping_block}
-            executionThreshold={gameState.execution_threshold}
-          />
-        ) : (
-          <>
-            <div
-              className="text-center text-red-100/50 text-[22px] tracking-widest uppercase mt-4"
-              style={{
-                fontFamily:
-                  "'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif",
-              }}
-            >
-              {gameState.tied_votes != null
-                ? `tied at ${gameState.tied_votes} · ${gameState.votes_to_take_block ?? gameState.tied_votes + 1} to beat`
-                : `${town.executionThreshold} to convict`}
-            </div>
-            <PlayerList players={town.players} />
-          </>
-        )
+      {/* In a dark room even this would be a light. */}
+      {status === "disconnected" && scene !== "dark" && (
+        <div className="lost">No connection. Trying again.</div>
       )}
     </div>
   );

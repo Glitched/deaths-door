@@ -26,6 +26,7 @@ use crate::error::{GameError, StoreError};
 use crate::event_store::EventStore;
 use crate::game_manager::GameManager;
 use crate::lighting::LightingManager;
+use crate::looks::RoleLooks;
 use crate::request_guard::{self, RequestGuard};
 use crate::routes;
 use crate::timer_state::TimerState;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub effects: Arc<EffectsEngine>,
     /// The live vote tally, if one is being taken (ephemeral, like the timer).
     pub vote: Arc<VoteSession>,
+    /// Who has looked at their role on a phone (ephemeral too).
+    pub looks: Arc<RoleLooks>,
     /// Runs changes one at a time and remembers recent ones, for safe retries.
     pub guard: Arc<RequestGuard>,
 }
@@ -62,12 +65,14 @@ impl AppState {
             Arc::clone(&manager),
         ));
         let vote = Arc::new(VoteSession::new(Arc::clone(&manager)));
+        let looks = Arc::new(RoleLooks::new(Arc::clone(&manager)));
         AppState {
             manager,
             timer,
             lighting,
             effects,
             vote,
+            looks,
             guard: Arc::new(RequestGuard::default()),
         }
     }
@@ -269,7 +274,7 @@ A new game starts with an **empty role pool**. The usual sequence is:
 1. `POST /game/new` with a `script_name` (e.g. `trouble_brewing`).
 2. `POST /characters/add/multi` to build the role pool.
 3. `POST /players/add` for each player — each is assigned a **random** role from the pool, which is then removed from the pool. Use `POST /players/add_traveler` to assign a specific traveler instead.
-4. `POST /players/set_visibility` with `{ "should_reveal_roles": true }` when roles should become visible. Until then, `GET /players/name/{name}` long-polls (~10s) and returns 408 if reveal is never enabled.
+4. `POST /players/set_visibility` with `{ "should_reveal_roles": true }` when roles should become visible. Until then, `GET /players/name/{name}` long-polls (~10s) and returns 408 if reveal is never enabled. Once a role is on the screen, the phone sends `POST /players/saw_role`, and the state lists the player in `saw_role`.
 
 ## Real-time updates
 

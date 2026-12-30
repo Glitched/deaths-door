@@ -29,6 +29,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(begin_day))
         .routes(routes!(announce_death))
         .routes(routes!(record_nomination))
+        .routes(routes!(correct_nomination))
         .routes(routes!(start_vote))
         .routes(routes!(set_vote_voters))
         .routes(routes!(set_vote_voter))
@@ -232,10 +233,17 @@ fn validate_nomination(
     Ok(false)
 }
 
-/// Check that every voter exists, appears only once, and has a vote. Everyone
-/// may support an exile.
-fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppResult<()> {
-    let eligible = game.eligible_voters();
+/// Everyone who may vote now. Everyone may support an exile.
+fn who_can_vote(game: &GameState, is_exile: bool) -> Vec<String> {
+    if is_exile {
+        game.players.iter().map(|p| p.name.clone()).collect()
+    } else {
+        game.eligible_voters()
+    }
+}
+
+/// Check that every voter exists, appears only once, and is `eligible`.
+fn validate_voters(game: &GameState, voters: &[String], eligible: &[String]) -> AppResult<()> {
     let mut seen = HashSet::new();
     for voter in voters {
         game.get_player(voter).ok_or_else(|| {
@@ -244,7 +252,7 @@ fn validate_voters(game: &GameState, voters: &[String], is_exile: bool) -> AppRe
         if !seen.insert(voter.as_str()) {
             return Err(AppError::bad_request(format!("Duplicate voter: {voter}")));
         }
-        if !is_exile && !eligible.contains(voter) {
+        if !eligible.contains(voter) {
             return Err(AppError::bad_request(if game.voudon_votes() {
                 format!("{voter} can't vote: only the Voudon and the dead can")
             } else {
@@ -306,7 +314,7 @@ async fn resolve_nomination(
         .manager
         .execute(|game| {
             let is_exile = validate_nomination(game, player_name, nominator)?;
-            validate_voters(game, voters, is_exile)?;
+            validate_voters(game, voters, &who_can_vote(game, is_exile))?;
             if judge.is_some() {
                 validate_judge(game, nominator, is_exile)?;
             }
@@ -444,6 +452,73 @@ async fn record_nomination(
     }))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct CorrectNominationRequest {
+    /// Who was nominated, from `nominations_today`.
+    #[schema(example = "Alice")]
+    pub player_name: String,
+    /// Everyone whose hand was up.
+    #[schema(example = json!(["Bob", "Carol"]))]
+    pub voters: Vec<String>,
+    /// Counted total, if it differs from what the voters' reminders say.
+    pub votes: Option<u32>,
+}
+
+/// Correct whose hands were up in one of today's nominations.
+///
+/// Works out the block again from all of the day's nominations, against the
+/// number of votes each needed at the time. Dead votes are spent or given back
+/// to match. Once the day has ended, use `POST /game/undo` first.
+#[utoipa::path(
+    post, path = "/game/nominations/correct", tag = "Game",
+    request_body = CorrectNominationRequest,
+    responses(
+        (status = 200, description = "Vote corrected; outcome plus full game state", body = NominationResponse),
+        (status = 400, description = "The day has ended, or a voter had no vote"),
+        (status = 404, description = "The player wasn't nominated today, or a voter was not found")
+    )
+)]
+async fn correct_nomination(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<CorrectNominationRequest>,
+) -> AppResult<Json<NominationResponse>> {
+    let mut outcome = NominationOutcome::BlockUnchanged;
+    state
+        .manager
+        .execute(|game| {
+            if !game.is_day() || game.day.ended {
+                return Err(
+                    AppError::bad_request("The day has ended").code(ErrorCode::NominationsClosed)
+                );
+            }
+            let player = game
+                .player_id(&req.player_name)
+                .ok_or_else(|| AppError::player_not_found(&req.player_name))?;
+            let at = game.nominations.iter().position(|n| n.player == player);
+            let at = at.ok_or_else(|| {
+                AppError::not_found(format!("{} wasn't nominated today", req.player_name))
+            })?;
+            let could = game.could_vote_in(&game.nominations[at]);
+            validate_voters(game, &req.voters, &could)?;
+            let votes = req
+                .votes
+                .unwrap_or_else(|| game.count_votes(&req.voters, false));
+            let outcomes = game.outcomes_with(player, votes);
+            outcome = outcomes[at];
+            Ok(Some(EventPayload::NominationCorrected {
+                player_name: req.player_name.clone(),
+                voters: req.voters.clone(),
+                votes,
+                outcomes,
+            }))
+        })
+        .await?;
+    Ok(Json(NominationResponse {
+        outcome,
+        state: build_game_state_response(&state).await?,
+    }))
+}
+
 // --- Live vote tally ---
 
 #[derive(Deserialize, ToSchema)]
@@ -514,7 +589,7 @@ async fn set_vote_voters(
 ) -> AppResult<Json<GameStateResponse>> {
     let game = state.manager.get_state().await?;
     let is_exile = state.vote.current().is_some_and(|v| v.is_exile);
-    validate_voters(&game, &req.voters, is_exile)?;
+    validate_voters(&game, &req.voters, &who_can_vote(&game, is_exile))?;
     if !state.vote.update_voters(|v| *v = req.voters).await {
         return Err(no_vote_open());
     }
@@ -556,7 +631,7 @@ async fn set_vote_voter(
         validate_voters(
             &game,
             std::slice::from_ref(&req.player_name),
-            tally.is_exile,
+            &who_can_vote(&game, tally.is_exile),
         )?;
     } else if game.get_player(&req.player_name).is_none() {
         return Err(AppError::player_not_found(&req.player_name));
@@ -640,7 +715,7 @@ async fn confirm_vote(
 
 #[derive(Serialize, ToSchema)]
 pub struct EndDayResponse {
-    /// The player who was executed (whoever was on the chopping block), if any.
+    /// The player who was executed, if any.
     pub executed: Option<String>,
     #[serde(flatten)]
     pub state: GameStateResponse,
@@ -653,10 +728,17 @@ pub struct EndDayParams {
     /// first death: registers as dead but lives on).
     #[serde(default)]
     pub result: ExecutionResult,
+    /// Execute this player, whoever is on the block: the votes were miscounted,
+    /// or a Virgin's nominator dies at once.
+    pub player: Option<String>,
+    /// Execute nobody, even with someone on the block.
+    #[serde(default)]
+    pub nobody: bool,
 }
 
 /// End the day: whoever is on the chopping block is executed.
 ///
+/// `player` or `nobody` overrules the block.
 /// With an empty block the day is recorded as ending without an execution.
 /// Either way nominations close, and ending the day again is a safe no-op. The
 /// game stays in day mode for last words — press `POST /game/night/begin` to
@@ -666,7 +748,8 @@ pub struct EndDayParams {
     params(EndDayParams),
     responses(
         (status = 200, description = "Day ended; executed player (if any) plus full game state", body = EndDayResponse),
-        (status = 400, description = "It is not daytime")
+        (status = 400, description = "It is not daytime, or the day already ended another way"),
+        (status = 404, description = "Player not found")
     )
 )]
 async fn end_day(
@@ -682,8 +765,26 @@ async fn end_day(
                     AppError::bad_request("The day has not begun").code(ErrorCode::WrongPhase)
                 );
             }
+            executed = match &params.player {
+                Some(_) if params.nobody => {
+                    return Err(AppError::bad_request("Send `player` or `nobody`, not both"));
+                }
+                Some(name) if game.get_player(name).is_none() => {
+                    return Err(AppError::player_not_found(name));
+                }
+                Some(name) if game.executed_today().as_ref() == Some(name) => {
+                    executed = Some(name.clone());
+                    return Ok(None);
+                }
+                Some(_) if game.nominations_closed() && game.day.ended => {
+                    return Err(AppError::bad_request("The day has already ended")
+                        .code(ErrorCode::NominationsClosed));
+                }
+                Some(name) => Some(name.clone()),
+                None if params.nobody => None,
+                None => game.chopping_block().map(|b| b.player_name),
+            };
             state.vote.clear_silent();
-            executed = game.chopping_block().map(|b| b.player_name);
             Ok(match &executed {
                 Some(name) => Some(EventPayload::PlayerExecuted {
                     player_name: name.clone(),

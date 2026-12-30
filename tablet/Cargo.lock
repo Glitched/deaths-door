@@ -1061,10 +1061,12 @@ dependencies = [
  "deaths-door",
  "gpui",
  "gpui_platform",
+ "image",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

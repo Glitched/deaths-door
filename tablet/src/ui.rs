@@ -1,260 +1,489 @@
-//! The screens. They are plain for now: the design is being worked out separately.
+//! The screens. What is on them follows the server's state; `Act` is everything
+//! a press can do, and `App::act` is where it happens.
 
 mod card;
-mod game;
+mod characters;
+mod circle;
+pub mod compose;
+mod day;
+pub mod ending;
+mod field;
+mod icons;
+mod marks;
+mod night;
+pub mod plan;
+mod play;
+pub mod rewind;
+pub mod setup;
+pub mod sheet;
 mod start;
+pub mod story;
+mod sundown;
+mod theme;
+pub mod today;
+mod touch;
+pub mod turn;
+mod tv;
+mod vote;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use deaths_door::game_state::{ExecutionResult, JudgeRuling};
 use deaths_door::routes::game::GameStateResponse;
+use deaths_door::status_effect::PlayerId;
 use gpui::{
-    ActivityGuard, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Task,
-    Window, div, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Pixels, Point, Render,
+    SharedString, Window, div, prelude::*, rgb,
 };
 
-use crate::link::Update;
+use self::compose::Compose;
+use self::icons::Icons;
+use self::play::{Game, Over};
+use self::setup::Do;
+use self::sheet::Leaf;
+use self::theme::{
+    BUTTON, BUTTON_OFF, BUTTON_PRESSED, GOLD, MAIN, MAIN_PRESSED, SELECTED, TEXT, WHITE, u,
+};
+use self::today::{Choice, View};
+use self::touch::{Press, Targets};
+use self::turn::{Answer, Edit};
 use crate::session::Session;
 use crate::settings::Settings;
 
-const BACKGROUND: u32 = 0x120f1a;
-const PANEL: u32 = 0x241f33;
-const TEXT: u32 = 0xe8e0d0;
-const MUTED: u32 = 0xa89fb8;
-const GOLD: u32 = 0xf1d9a0;
-const WARNING: u32 = 0xe08a7a;
-const GOOD: u32 = 0x3f6ea5;
-const EVIL: u32 = 0x9c2f2f;
+/// A change of meaning under a finger shouldn't be acted on.
+const SETTLE: Duration = Duration::from_millis(500);
+/// Out of sight for this long, the screen comes back covered.
+const AWAY: Duration = Duration::from_secs(5);
 
-enum Screen {
-    /// Host or connect.
+/// Everything a press can do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    // Choosing where the game runs.
+    Here,
+    Elsewhere,
+    Type(char),
+    Erase,
+    UseAddress(String),
     Start,
-    /// Typing a server's address.
-    Address,
-    Game(Box<Game>),
+    // Around the game.
+    Tv,
+    /// See everything that happened, and go back to any of it.
+    FixMistake,
+    Rewind(rewind::Do),
+    /// Every character on the script, for whoever asks.
+    Characters,
+    /// One of them, large enough to turn round to a player.
+    About(String),
+    /// Change the card that is being made.
+    Compose(Compose),
+    Play,
+    Leave,
+    Covered,
+    Uncover,
+    Undo,
+    TryAgain,
+    CloseError,
+    // The night.
+    Main,
+    Back,
+    Go(String),
+    Dawn,
+    Seat(PlayerId),
+    Answer(Answer),
+    Dies(String, bool),
+    Heir(String),
+    Mark(String),
+    Edit(Edit),
+    Pick(String),
+    Show,
+    /// The middle of a card, which is held to close it.
+    Card,
+    CloseCard,
+    ToSleep,
+    /// What a character does, in a small box beside its name.
+    Rule(String),
+    // A player's sheet.
+    Sheet(PlayerId),
+    CloseSheet,
+    Alive(bool),
+    Evil(bool),
+    Reminder(String),
+    /// Something else in place of the sheet, or again for the sheet.
+    Leaf(Leaf),
+    /// They are this character now, or believe they are.
+    Become(String),
+    /// Whether their dead vote is spent.
+    DeadVote,
+    Shoot,
+    TurnShot,
+    // The day.
+    View(View),
+    /// Show secrets for a moment, or hide them.
+    Peek,
+    /// How the player being announced was found.
+    Found(usize),
+    MoreWays,
+    TimerRun,
+    TimerAdd(i64),
+    TimerSet(i64),
+    /// Between a nomination and a call for a traveler's exile.
+    Exile,
+    HoldVote,
+    CancelVote,
+    Judge(JudgeRuling),
+    Choose(Choice),
+    Fate(ExecutionResult),
+    Recount(String),
+    CancelRecount,
+    KeepPlaying,
+    // After the game.
+    RevealAll,
+    HideAll,
+    OtherSide,
+    CopyJournal,
+    // Setting up a game.
+    NewGame,
+    /// The same players, with new characters.
+    PlayAgain,
+    Setup(Do),
 }
 
-struct Game {
-    session: Session,
-    state: Option<GameStateResponse>,
-    /// Why the connection is down, while it is.
-    lost: Option<String>,
-    /// The page for the TV. Looked up again now and then, as the network changes.
-    tv_url: Option<String>,
-    /// Ends with the game.
-    _follow: Task<()>,
-    _watch_network: Task<()>,
-    _awake: Task<Option<ActivityGuard>>,
+impl Act {
+    /// What holding does, and after how long.
+    fn hold(&self) -> Option<(Duration, Act)> {
+        match self {
+            Self::Seat(player) => Some((Duration::from_millis(450), Self::Sheet(*player))),
+            Self::Card => Some((Duration::from_millis(600), Self::CloseCard)),
+            Self::Covered => Some((Duration::from_millis(600), Self::Uncover)),
+            Self::Setup(Do::Put(name) | Do::Bluff(name) | Do::Believe(name)) => {
+                let about = Self::Setup(Do::About(name.clone()));
+                Some((Duration::from_millis(450), about))
+            }
+            _ => None,
+        }
+    }
+
+    fn taps(&self) -> bool {
+        !matches!(self, Self::Card | Self::Covered)
+    }
+}
+
+enum Screen {
+    Start,
+    Game(Box<Game>),
 }
 
 pub struct App {
     folder: PathBuf,
     port: u16,
     settings: Settings,
+    /// On another computer rather than here.
+    elsewhere: bool,
     address: String,
     error: Option<String>,
     screen: Screen,
+    /// Hidden until held, after the tablet was put down or away.
+    covered: bool,
+    away_since: Option<Instant>,
     focus: FocusHandle,
+    targets: Targets,
+    press: Option<Press>,
+    /// Where and when a finger last lifted from something pressable.
+    touched: Option<(Point<Pixels>, Instant)>,
+    icons: Icons,
+    /// Which game's replies to take.
+    games: usize,
 }
 
 impl App {
     pub fn new(folder: PathBuf, port: u16, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        theme::load_fonts(cx);
         let settings = Settings::load(&folder);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.observe_window_activation(window, |app, window, cx| {
+            let now = cx.background_executor().now();
+            if !window.is_window_active() {
+                app.away_since = Some(now);
+            } else if let Some(since) = app.away_since.take() {
+                let playing = app.state().is_some();
+                if playing && now.duration_since(since) >= AWAY {
+                    app.covered = true;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         Self {
             address: settings.server.clone(),
             folder,
             port,
             settings,
+            elsewhere: false,
             error: None,
             screen: Screen::Start,
+            covered: false,
+            away_since: None,
             focus,
+            targets: Targets::default(),
+            press: None,
+            touched: None,
+            icons: Icons::new(),
+            games: 0,
         }
     }
 
-    pub fn host(&mut self, cx: &mut Context<Self>) {
-        let session = Session::host(&self.folder.join("games.db"), self.port);
-        self.open(session, cx);
-    }
-
-    pub fn connect(&mut self, cx: &mut Context<Self>) {
-        let session = Session::connect(&self.address);
-        if session.is_ok() {
-            self.settings.server = self.address.clone();
-            if let Err(error) = self.settings.save(&self.folder) {
-                eprintln!("deaths-door: can't save the settings: {error}");
-            }
-        }
-        self.open(session, cx);
-    }
-
-    fn open(&mut self, session: anyhow::Result<Session>, cx: &mut Context<Self>) {
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let session = if self.elsewhere {
+            Session::connect(&self.address)
+        } else {
+            Session::host(&self.folder.join("games.db"), self.port)
+        };
         match session {
             Ok(session) => {
+                if self.elsewhere {
+                    self.settings.server = self.address.trim().to_string();
+                    if let Err(error) = self.settings.save(&self.folder) {
+                        eprintln!("deaths-door: can't save the settings: {error}");
+                    }
+                }
                 self.error = None;
-                self.screen = Screen::Game(Box::new(Game::new(session, cx)));
+                self.games += 1;
+                self.screen = Screen::Game(Box::new(Game::new(
+                    self.games,
+                    session,
+                    self.folder.clone(),
+                    cx,
+                )));
             }
             Err(error) => self.error = Some(error.to_string()),
         }
-        cx.notify();
     }
 
-    /// Close the game, and stop hosting it.
-    pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::Start;
-        cx.notify();
-    }
-
-    pub fn enter_address(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.screen = Screen::Address;
-        cx.notify();
-    }
-
-    fn back(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.leave(cx);
-    }
-
-    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.error = None;
-        self.address
-            .extend(text.chars().filter(|c| c.is_ascii_graphic()));
-        cx.notify();
-    }
-
-    fn erase(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.address.pop();
-        cx.notify();
-    }
-
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.screen, Screen::Address) {
-            return;
+    fn game(&self) -> Option<&Game> {
+        match &self.screen {
+            Screen::Game(game) => Some(game),
+            Screen::Start => None,
         }
-        match event.keystroke.key.as_str() {
-            "backspace" => self.erase(cx),
-            "enter" => self.connect(cx),
-            "escape" => self.back(cx),
-            _ => {
-                if let Some(text) = event.keystroke.key_char.clone() {
-                    self.type_text(&text, cx);
-                }
-            }
+    }
+
+    fn game_mut(&mut self) -> Option<&mut Game> {
+        match &mut self.screen {
+            Screen::Game(game) => Some(game),
+            Screen::Start => None,
         }
     }
 
     /// The game being shown, once its state has arrived.
     pub fn state(&self) -> Option<&GameStateResponse> {
-        match &self.screen {
-            Screen::Game(game) => game.state.as_ref(),
-            _ => None,
-        }
+        self.game()?.state.as_deref()
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        let failed = self.game().and_then(|game| game.failed.as_ref());
+        failed
+            .map(|failed| failed.why.as_str())
+            .or(self.error.as_deref())
     }
-}
 
-impl Game {
-    fn new(session: Session, cx: &mut Context<App>) -> Self {
-        let updates = session.updates.clone();
-        let follow = cx.spawn(async move |app, cx| {
-            while let Ok(update) = updates.recv().await {
-                let shown = app.update(cx, |app, cx| {
-                    if let Screen::Game(game) = &mut app.screen {
-                        match update {
-                            Update::Game(state) => {
-                                game.state = Some(*state);
-                                game.lost = None;
-                            }
-                            Update::Lost(reason) => game.lost = Some(reason),
-                        }
-                        cx.notify();
-                    }
-                });
-                if shown.is_err() {
-                    return;
+    /// Where something pressable is on the screen, for tests.
+    pub fn find(&self, act: &Act) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.targets.find(act)
+    }
+
+    pub fn act(&mut self, act: Act, cx: &mut Context<Self>) {
+        match act {
+            Act::Here => self.elsewhere = false,
+            Act::Elsewhere => self.elsewhere = true,
+            Act::Type(letter) => self.address.push(letter),
+            Act::Erase => {
+                self.address.pop();
+            }
+            Act::UseAddress(address) => self.address = address,
+            Act::Start => {
+                self.start(cx);
+                cx.notify();
+                return;
+            }
+            // Dropping the game stops hosting it.
+            Act::Leave => self.screen = Screen::Start,
+            Act::Uncover => self.covered = false,
+            Act::Covered | Act::Card => {}
+            Act::Setup(Do::About(name)) => {
+                let near = self.under_finger();
+                let setup = self.game_mut().and_then(Game::setup_mut);
+                if let (Some(setup), Some(near)) = (setup, near) {
+                    setup.tell(name, near);
                 }
             }
-        });
-        let watch_network = cx.spawn(async move |app, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
-                    .await;
-                let checked = app.update(cx, |app, cx| {
-                    if let Screen::Game(game) = &mut app.screen {
-                        let url = game.session.tv_url();
-                        if url != game.tv_url {
-                            game.tv_url = url;
-                            cx.notify();
-                        }
-                    }
-                });
-                if checked.is_err() {
-                    return;
+            Act::Rule(name) => {
+                let near = self.targets.find(&Act::Rule(name.clone()));
+                if let (Some(game), Some(near)) = (self.game_mut(), near)
+                    && game.over == Over::Nothing
+                {
+                    game.over = Over::Rule(name, near);
                 }
             }
-        });
-        // The TV and other devices depend on this one while it hosts, and the
-        // storyteller shouldn't have to unlock it between turns either way.
-        let awake = cx.prevent_idle_sleep("A game is being played");
-        let awake = cx.spawn(async move |_, _| match awake.await {
-            Ok(guard) => Some(guard),
-            Err(error) => {
-                eprintln!("deaths-door: can't keep the tablet awake: {error}");
-                None
+            act => {
+                if let Some(game) = self.game_mut() {
+                    game.act(act, cx);
+                }
             }
-        });
-        Self {
-            tv_url: session.tv_url(),
-            session,
-            state: None,
-            lost: None,
-            _follow: follow,
-            _watch_network: watch_network,
-            _awake: awake,
         }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        // Held down, only erasing goes on.
+        if self.covered || (event.is_held && key != "backspace") {
+            return;
+        }
+        if !command && self.setup_key(event, cx) {
+            // It would also be typed otherwise.
+            cx.stop_propagation();
+            return;
+        }
+        let retold = self.game().filter(|game| game.over == Over::Nothing);
+        if !command && let Some(act) = retold.and_then(|game| game.rewind_key(key)) {
+            return self.act(act, cx);
+        }
+        let Some(game) = self.game() else {
+            match key {
+                "enter" => self.act(Act::Start, cx),
+                "backspace" if self.elsewhere => self.act(Act::Erase, cx),
+                _ if self.elsewhere && !command => {
+                    let typed = event.keystroke.key_char.clone().unwrap_or_default();
+                    for letter in typed.chars().filter(char::is_ascii_graphic) {
+                        self.act(Act::Type(letter), cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        };
+        let act = match (key, &game.over) {
+            ("z", _) if command => Act::Undo,
+            ("escape" | "enter" | "space", Over::Card(_)) => Act::CloseCard,
+            ("enter" | "space", Over::Asleep) => Act::ToSleep,
+            ("escape", Over::Sheet(_)) if game.leaf != Leaf::Nothing => Act::Leaf(Leaf::Nothing),
+            ("escape" | "enter", Over::Sheet(_)) => Act::CloseSheet,
+            ("escape" | "enter" | "space", Over::Rule(..)) => Act::CloseSheet,
+            ("escape", Over::Characters(None)) => Act::CloseSheet,
+            ("escape" | "enter", Over::Characters(Some(_))) => Act::Characters,
+            ("escape", Over::Compose(card)) => Act::Sheet(card.to),
+            ("enter", Over::Compose(_)) => Act::Main,
+            ("escape", Over::Shot(shot)) if !shot.told => Act::CloseSheet,
+            ("enter", Over::Shot(_)) => Act::Main,
+            ("escape", Over::Edit(edit)) => Act::Edit(*edit),
+            ("enter" | "escape", Over::Tv) => game.tv_main(),
+            (key, Over::Nothing) => match game.key(key) {
+                Some(act) => act,
+                None => return,
+            },
+            _ => return,
+        };
+        self.act(act, cx);
+    }
+
+    /// A pressable box. Buttons have a fill and no outline.
+    fn button(&self, act: Act) -> Div {
+        let pressed = self.pressed(&act);
+        div()
+            .relative()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if pressed { BUTTON_PRESSED } else { BUTTON }))
+            .text_color(rgb(TEXT))
+            .child(self.targets.over(act))
+    }
+
+    /// A button for one of several settings; gold when it is the one.
+    fn option(&self, act: Act, on: bool) -> Div {
+        self.button(act)
+            .when(on, |b| b.bg(rgb(SELECTED)).text_color(rgb(GOLD)))
+    }
+
+    /// The one button that moves the game on, in the corner.
+    fn main_button(
+        &self,
+        act: Act,
+        text: impl Into<SharedString>,
+        note: String,
+        ready: bool,
+        size: f32,
+    ) -> Div {
+        let pressed = self.pressed(&act);
+        self.button(act)
+            .flex_col()
+            .flex_1()
+            .h(u(124.))
+            .when(ready, |b| {
+                b.bg(rgb(if pressed { MAIN_PRESSED } else { MAIN }))
+            })
+            .text_color(rgb(WHITE))
+            .child(
+                theme::line(text, size, WHITE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(u(38.)),
+            )
+            .children((!note.is_empty()).then(|| theme::line(note, 18., WHITE)))
+    }
+
+    /// The main button's place while there is something else to do first.
+    fn idle_button(&self, text: &'static str) -> Div {
+        let text = theme::line(text, 30., 0xc9aeab);
+        div()
+            .h(u(124.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BUTTON_OFF))
+            .child(text.font_weight(FontWeight::SEMIBOLD).line_height(u(38.)))
+    }
+
+    /// A button in the row at the top.
+    fn small_button(&self, act: Act, text: &'static str) -> Div {
+        self.button(act)
+            .h(u(50.))
+            .px(u(18.))
+            .child(theme::line(text, 19., TEXT))
     }
 }
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let screen = match &self.screen {
-            Screen::Start => self.render_start(cx).into_any_element(),
-            Screen::Address => self.render_address(cx).into_any_element(),
-            Screen::Game(game) => game.render(window.viewport_size(), cx).into_any_element(),
+        theme::scale(window);
+        let screen = if self.covered {
+            self.render_cover(window, cx).into_any_element()
+        } else if self.game().is_none() {
+            self.render_start(window).into_any_element()
+        } else {
+            self.render_game(window, cx).into_any_element()
         };
-        div()
+        let [left, top] = theme::corner(window);
+        theme::page()
             .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .text_size(px(20.))
+            .relative()
+            .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .child(screen)
+            .child(touch::listen(cx.weak_entity(), self.targets.clone()))
+            .child(
+                div()
+                    .absolute()
+                    .left(u(left))
+                    .top(u(top))
+                    .w(u(theme::WIDTH))
+                    .h(u(theme::HEIGHT))
+                    .overflow_hidden()
+                    .child(screen),
+            )
     }
-}
-
-/// A button large enough for a thumb.
-fn button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .min_h(px(64.))
-        .px(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(14.))
-        .bg(rgb(PANEL))
-        .text_size(px(22.))
-        .cursor_pointer()
-        .active(|style| style.opacity(0.6))
-        .child(label.into())
 }

@@ -63,9 +63,6 @@ pub struct Transition {
 pub struct GameManager {
     inner: Mutex<Inner>,
     tx: broadcast::Sender<GameState>,
-    /// Serializes lazy initialization in `get_state` so concurrent first
-    /// requests (overlay SSE, iOS, timer) don't each create/load a game.
-    init_lock: Mutex<()>,
 }
 
 impl GameManager {
@@ -79,7 +76,6 @@ impl GameManager {
                 can_redo: false,
             }),
             tx,
-            init_lock: Mutex::new(()),
         }
     }
 
@@ -187,32 +183,42 @@ impl GameManager {
 
     /// Get the current game state, auto-creating/loading if none exists.
     pub async fn get_state(&self) -> Result<GameState, GameError> {
-        if let Some(state) = self.inner.lock().await.state.clone() {
+        // One lock for looking and opening: a game that another request starts
+        // in between would be replaced.
+        let mut inner = self.inner.lock().await;
+        if let Some(state) = inner.state.clone() {
             return Ok(state);
         }
-
-        // Hold the init lock across the create/load decision; re-check once we
-        // have it, since another task may have initialized while we waited.
-        let _init = self.init_lock.lock().await;
-        if let Some(state) = self.inner.lock().await.state.clone() {
-            return Ok(state);
-        }
-
         if sample_game_enabled() {
-            self.create_sample_game().await?;
-        } else {
-            let most_recent = self.inner.lock().await.store.get_most_recent_game_id()?;
-            if let Some(game_id) = most_recent {
-                self.load_game(game_id).await?;
-            } else {
-                self.create_game("trouble_brewing").await?;
-            }
+            return self.create_sample_game(&mut inner);
         }
-        self.state().await
+        match inner.store.get_most_recent_game_id()? {
+            Some(game_id) => self.open(&mut inner, game_id),
+            None => self.create(&mut inner, "trouble_brewing"),
+        }
     }
 
     pub async fn create_game(&self, script_name: &str) -> Result<GameState, GameError> {
         let mut inner = self.inner.lock().await;
+        self.create(&mut inner, script_name)
+    }
+
+    /// Start a game in which `events` have happened.
+    pub async fn create_game_with(
+        &self,
+        script_name: &str,
+        events: Vec<EventPayload>,
+    ) -> Result<GameState, GameError> {
+        let mut inner = self.inner.lock().await;
+        let mut state = self.create(&mut inner, script_name)?;
+        for event in events {
+            state = self.commit(&mut inner, &state, event)?;
+        }
+        Ok(state)
+    }
+
+    /// Start a game and make it the current one.
+    fn create(&self, inner: &mut Inner, script_name: &str) -> Result<GameState, GameError> {
         let game_id = Uuid::new_v4();
         let event = GameEvent {
             id: Uuid::new_v4(),
@@ -227,7 +233,7 @@ impl GameManager {
         let new_state = apply(&initial, &event);
         inner.store.append(&event)?;
         inner.can_redo = false;
-        self.publish(&mut inner, new_state.clone());
+        self.publish(inner, new_state.clone());
         Ok(new_state)
     }
 
@@ -338,8 +344,8 @@ impl GameManager {
         Ok(summaries)
     }
 
-    async fn create_sample_game(&self) -> Result<(), GameError> {
-        self.create_game("trouble_brewing").await?;
+    fn create_sample_game(&self, inner: &mut Inner) -> Result<GameState, GameError> {
+        let mut state = self.create(inner, "trouble_brewing")?;
 
         let roles = [
             "Imp",
@@ -356,10 +362,9 @@ impl GameManager {
             "Monk",
             "Virgin", // good
         ];
-        self.dispatch(EventPayload::RolesIncluded {
+        let mut events = vec![EventPayload::RolesIncluded {
             names: roles.iter().map(|s| s.to_string()).collect(),
-        })
-        .await?;
+        }];
 
         let players = [
             ("Ryan", "Baron", "evil"),
@@ -375,12 +380,11 @@ impl GameManager {
             ("Claude", "Monk", "good"),
         ];
         for (name, role, alignment) in players {
-            self.dispatch(EventPayload::PlayerAdded {
+            events.push(EventPayload::PlayerAdded {
                 player_name: name.to_string(),
                 character_name: role.to_string(),
                 alignment: alignment.to_string(),
-            })
-            .await?;
+            });
         }
 
         for (player, effect) in [
@@ -388,29 +392,29 @@ impl GameManager {
             ("Yash", "No Ability"),
             ("Ryan", "Is The Demon"),
         ] {
-            self.dispatch(EventPayload::StatusEffectAdded {
+            events.push(EventPayload::StatusEffectAdded {
                 player_name: player.to_string(),
                 effect: effect.to_string(),
                 source: None,
                 expires: None,
-            })
-            .await?;
+            });
         }
 
-        self.dispatch(EventPayload::PlayerAliveSet {
+        events.push(EventPayload::PlayerAliveSet {
             player_name: "Yash".to_string(),
             is_alive: false,
             secretly_alive: false,
             cleared_effects: Vec::new(),
-        })
-        .await?;
-        self.dispatch(EventPayload::DeadVoteUsedSet {
+        });
+        events.push(EventPayload::DeadVoteUsedSet {
             player_name: "Yash".to_string(),
             has_used_dead_vote: true,
-        })
-        .await?;
+        });
 
-        Ok(())
+        for event in events {
+            state = self.commit(inner, &state, event)?;
+        }
+        Ok(state)
     }
 }
 

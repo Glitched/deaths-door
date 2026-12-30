@@ -19,10 +19,12 @@ deaths-door = { path = "../backend", default-features = false }
 # The tablet's own version of GPUI, from the pad3-os repository next to this one.
 gpui = { path = "../../pad3-os/upstream/0.7.12/gpui/crates/gpui" }
 gpui_platform = { path = "../../pad3-os/upstream/0.7.12/gpui/crates/gpui_platform", features = ["wayland", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 lto = "thin"

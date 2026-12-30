@@ -1,5 +1,6 @@
 //! Routes for game management, night phases, and consolidated state.
 
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 
 use axum::extract::{Query, State};
@@ -7,6 +8,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use futures_core::Stream;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
@@ -23,20 +25,23 @@ use crate::effects::ActiveEffect;
 use crate::events::{describe_event, EventPayload};
 use crate::game_manager::{GameSummary, Snapshot, Transition};
 use crate::game_state::{
-    game_state_to_included_role_outs, ChoppingBlock, ExecutionResult, Exile, GameState, Nomination,
-    Phase,
+    game_state_to_included_role_outs, ChoppingBlock, ExecutionResult, Exile, GameOver, GameState,
+    Nomination, Phase,
 };
 use crate::lighting::LightingScene;
 use crate::night_info::NightStepOut;
 use crate::player::PlayerOut;
+use crate::routes::players::push_counts;
 use crate::routes::timer::TimerStateResponse;
 use crate::script_name::ScriptName;
+use crate::scripts::get_script_by_name;
 use crate::status_effect::{Expiry, StatusEffectOut};
 use crate::vote::VoteInProgress;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(new_game))
+        .routes(routes!(deal))
         .routes(routes!(get_game_script))
         .routes(routes!(get_game_script_roles))
         .routes(routes!(get_first_night_steps))
@@ -52,6 +57,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(set_chopping_block))
         .routes(routes!(clear_chopping_block))
         .routes(routes!(end_game))
+        .routes(routes!(reveal_roles))
         .routes(routes!(get_game_journal))
         .routes(routes!(get_game_history))
         .routes(routes!(rewind_game))
@@ -153,6 +159,13 @@ pub struct GameStateBase {
     /// A heads-up that the game may be over (demon dead, or two players left
     /// with the demon standing). The storyteller confirms via `POST /game/end`.
     pub game_over_hint: Option<String>,
+    /// The same as `game_over_hint`: who would win, and why in a short line.
+    /// Keep it off the screen while a death is still to be announced. Stays once
+    /// the game has ended, to say why.
+    pub game_over: Option<GameOver>,
+    /// Whose characters the projector shows after the game, set via
+    /// `POST /game/reveal`.
+    pub revealed_players: Vec<String>,
 }
 
 pub fn game_state_base(state: &GameState) -> GameStateBase {
@@ -199,6 +212,8 @@ pub fn game_state_base(state: &GameState) -> GameStateBase {
             .as_deref()
             .map(|w| Alignment::from_str(w).unwrap_or(Alignment::Unknown)),
         game_over_hint: state.game_over_hint(),
+        game_over: state.game_over(),
+        revealed_players: state.revealed_players(),
     }
 }
 
@@ -220,6 +235,10 @@ pub struct GameStateResponse {
     /// The live vote tally, if one is being taken (`/game/vote/*`). The
     /// overlay shows the count climbing as voters are selected.
     pub vote_in_progress: Option<VoteInProgress>,
+    /// Who has looked at their role on a phone, sent by `POST /players/saw_role`.
+    /// Forgotten when another game starts or the server restarts.
+    #[serde(default)]
+    pub saw_role: Vec<String>,
 }
 
 pub async fn build_game_state_response(state: &AppState) -> AppResult<GameStateResponse> {
@@ -248,6 +267,7 @@ async fn with_live_state(snapshot: &Snapshot, app: &AppState) -> GameStateRespon
         },
         active_effect: app.effects.active(),
         vote_in_progress,
+        saw_role: app.looks.names(game),
     }
 }
 
@@ -297,6 +317,133 @@ async fn new_game(
         status: "success".to_string(),
         script_name: script_name.value().to_string(),
     }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DealRequest {
+    #[schema(example = "trouble_brewing")]
+    pub script_name: String,
+    /// Everyone playing, clockwise.
+    #[schema(example = json!(["Alice", "Bob", "Carol", "Dan", "Erin"]))]
+    pub players: Vec<String>,
+    /// One character for each player, dealt at random.
+    #[schema(example = json!(["Imp", "Baron", "Drunk", "Empath", "Monk"]))]
+    pub characters: Vec<String>,
+    /// Who the Drunk (or the Lunatic) believes they are, if they are among the
+    /// characters.
+    #[serde(default)]
+    #[schema(example = json!({ "Drunk": "Chef" }))]
+    pub believes: HashMap<String, String>,
+    /// Up to three good characters for the Demon to claim.
+    #[serde(default)]
+    #[schema(example = json!(["Soldier", "Mayor", "Slayer"]))]
+    pub bluffs: Vec<String>,
+}
+
+/// Start a new game with everyone seated and dealt a character, in one call.
+///
+/// Nothing changes unless all of it is right. The number of each type isn't
+/// checked, as that is up to the storyteller. Add travelers afterwards.
+#[utoipa::path(
+    post, path = "/game/deal", tag = "Game",
+    request_body = DealRequest,
+    responses(
+        (status = 200, description = "Game started; full game state returned", body = GameStateResponse),
+        (status = 400, description = "As many characters as players are needed, and the Drunk needs one to believe in"),
+        (status = 404, description = "Unknown script or character"),
+        (status = 409, description = "Two players share a name")
+    )
+)]
+async fn deal(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<DealRequest>,
+) -> AppResult<Json<GameStateResponse>> {
+    let script_name = ScriptName::from_str(&req.script_name)
+        .ok_or_else(|| AppError::not_found("Script not found"))?;
+    let events = deal_events(script_name, &req)?;
+    state.vote.clear_silent();
+    let game = state
+        .manager
+        .create_game_with(script_name.value(), events)
+        .await?;
+    push_counts(&state, &game).await;
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
+/// What happens in a new game to seat and deal to everyone.
+fn deal_events(script_name: ScriptName, req: &DealRequest) -> AppResult<Vec<EventPayload>> {
+    let script = get_script_by_name(script_name.value())
+        .ok_or_else(|| AppError::internal("The script isn't loaded"))?;
+    let find = |name: &String| {
+        script.get_character(name).ok_or_else(|| {
+            AppError::not_found(format!("{name} isn't a character of this script"))
+                .code(ErrorCode::CharacterNotFound)
+        })
+    };
+    let mut names = HashSet::new();
+    if let Some(name) = req.players.iter().find(|name| !names.insert(*name)) {
+        return Err(
+            AppError::conflict(format!("Two players are called {name}")).code(ErrorCode::NameTaken)
+        );
+    }
+    if req.players.is_empty() || req.players.len() != req.characters.len() {
+        return Err(AppError::bad_request(format!(
+            "{} players need as many characters, not {}",
+            req.players.len(),
+            req.characters.len()
+        )));
+    }
+    if req.bluffs.len() > 3 {
+        return Err(AppError::bad_request("At most 3 demon bluffs allowed"));
+    }
+
+    // Each card with the character it says, and the reminder that says what it
+    // really is.
+    let mut cards = Vec::new();
+    for name in &req.characters {
+        let character = find(name)?;
+        if character.is_dealt() {
+            cards.push((character, None));
+            continue;
+        }
+        let believed = req.believes.get(name).ok_or_else(|| {
+            AppError::bad_request(format!("Choose who the {name} believes they are"))
+        })?;
+        let believed = find(believed)?;
+        if !believed.is_dealt() {
+            return Err(AppError::bad_request(format!(
+                "The {name} can't believe they are the {}",
+                believed.name
+            )));
+        }
+        cards.push((believed, Some(character)));
+    }
+    let bluffs = req.bluffs.iter().map(|b| Ok(find(b)?.name.clone()));
+    let bluffs = bluffs.collect::<AppResult<Vec<_>>>()?;
+
+    let mut events = vec![EventPayload::RolesIncluded {
+        names: cards.iter().map(|(card, _)| card.name.clone()).collect(),
+    }];
+    cards.shuffle(&mut rand::thread_rng());
+    for (player, (card, really)) in req.players.iter().zip(cards) {
+        events.push(EventPayload::PlayerAdded {
+            player_name: player.clone(),
+            character_name: card.name.clone(),
+            alignment: really.unwrap_or(card).alignment.as_str().to_string(),
+        });
+        if let Some(really) = really {
+            events.push(EventPayload::StatusEffectAdded {
+                player_name: player.clone(),
+                effect: format!("Is the {}", really.name),
+                source: None,
+                expires: None,
+            });
+        }
+    }
+    if !bluffs.is_empty() {
+        events.push(EventPayload::DemonBluffsSet { bluffs });
+    }
+    Ok(events)
 }
 
 /// The current game's script id.
@@ -681,6 +828,9 @@ pub struct EndGameRequest {
     /// The winning team.
     #[schema(example = "good")]
     pub winner: Alignment,
+    /// Allow changing the winner of a game that has already ended.
+    #[serde(default)]
+    pub change: bool,
 }
 
 /// Record the end of the game and which team won.
@@ -689,7 +839,7 @@ pub struct EndGameRequest {
 /// game-ending (demon dead, or two players left with the demon standing),
 /// but the storyteller makes the call — abilities like the Scarlet Woman can
 /// keep a game going. Recorded as an event, so it closes out `/game/journal`;
-/// rewind to un-end a game.
+/// rewind to un-end a game, or send `change` if the other team won.
 #[utoipa::path(
     post, path = "/game/end", tag = "Game",
     request_body = EndGameRequest,
@@ -708,7 +858,11 @@ async fn end_game(
     state
         .manager
         .execute(|game| {
-            if game.winner.is_some() {
+            let unchanged = game.winner.as_deref() == Some(req.winner.as_str());
+            if req.change && unchanged {
+                return Ok(None);
+            }
+            if game.winner.is_some() && !req.change {
                 return Err(AppError::bad_request(
                     "The game has already ended (rewind to change the outcome)",
                 )
@@ -717,6 +871,50 @@ async fn end_game(
             state.vote.clear_silent();
             Ok(Some(EventPayload::GameEnded {
                 winner: req.winner.as_str().to_string(),
+            }))
+        })
+        .await?;
+    Ok(Json(build_game_state_response(&state).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct RevealRequest {
+    /// Everyone whose character to show. Replaces the ones shown before, so an
+    /// empty list hides them all.
+    #[schema(example = json!(["Alice", "Bob"]))]
+    pub players: Vec<String>,
+}
+
+/// Show players' characters on the projector once the game is over, one after
+/// the other or all at once.
+#[utoipa::path(
+    post, path = "/game/reveal", tag = "Game",
+    request_body = RevealRequest,
+    responses(
+        (status = 200, description = "Full game state returned", body = GameStateResponse),
+        (status = 400, description = "The game isn't over"),
+        (status = 404, description = "Player not found")
+    )
+)]
+async fn reveal_roles(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<RevealRequest>,
+) -> AppResult<Json<GameStateResponse>> {
+    state
+        .manager
+        .execute(|game| {
+            if game.winner.is_none() {
+                return Err(AppError::bad_request(
+                    "Characters are only shown once the game has ended",
+                ));
+            }
+            let unknown = req.players.iter().find(|p| game.get_player(p).is_none());
+            if let Some(name) = unknown {
+                return Err(AppError::player_not_found(name));
+            }
+            let changed = game.revealed_players() != req.players;
+            Ok(changed.then_some(EventPayload::RolesRevealed {
+                players: req.players,
             }))
         })
         .await?;
@@ -752,6 +950,7 @@ async fn get_game_journal(
     // Follow the replayed phase rather than specific events, so games driven by
     // the raw night-step bookmark get their sections too.
     let mut current = GameState::initial(game.game_id, "");
+    let mut ending = String::new();
     for event in &events {
         let next = apply(&current, event);
         if next.phase != current.phase {
@@ -778,15 +977,20 @@ async fn get_game_journal(
             | EventPayload::RoleVisibilitySet { .. }
             | EventPayload::RoleIncluded { .. }
             | EventPayload::RolesIncluded { .. }
-            | EventPayload::RoleRemoved { .. } => {}
-            EventPayload::GameEnded { .. } => {
-                journal.push_str(&format!("\n**{}**\n", describe_event(&event.payload)));
+            | EventPayload::RoleRemoved { .. }
+            | EventPayload::RolesRevealed { .. } => {}
+            // The last one counts, if it was corrected.
+            EventPayload::GameEnded { winner } => {
+                if game.winner.as_ref() == Some(winner) {
+                    ending = format!("\n**{}**\n", describe_event(&event.payload));
+                }
             }
             payload => {
                 journal.push_str(&format!("- {}\n", describe_event(payload)));
             }
         }
     }
+    journal.push_str(&ending);
 
     Ok((
         [(
@@ -799,19 +1003,23 @@ async fn get_game_journal(
 
 // --- Event sourcing endpoints ---
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct EventOut {
     /// 1-indexed version produced by this event (use with rewind/fork).
     pub version: i64,
     pub description: String,
     pub event_type: String,
     pub timestamp: String,
+    /// The day or night it happened in, e.g. the first night and `1`. What
+    /// begins one is part of it.
+    pub phase: Phase,
+    pub number: u32,
     /// Event-specific payload (fields vary by `event_type`).
     #[schema(value_type = Object)]
     pub payload: serde_json::Value,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HistoryResponse {
     pub game_id: String,
     pub version: i64,
@@ -824,9 +1032,11 @@ pub struct HistoryResponse {
 async fn get_game_history(State(state): State<AppState>) -> AppResult<Json<HistoryResponse>> {
     let game = state.manager.get_state().await?;
     let events = state.manager.get_history().await?;
+    let mut then = GameState::initial(game.game_id, "");
     let event_outs = events
         .into_iter()
         .map(|e| {
+            then = apply(&then, &e);
             // Full payload minus the "type" discriminator (matches Python).
             let mut payload = serde_json::to_value(&e.payload).unwrap_or(serde_json::Value::Null);
             if let Some(obj) = payload.as_object_mut() {
@@ -837,6 +1047,12 @@ async fn get_game_history(State(state): State<AppState>) -> AppResult<Json<Histo
                 description: describe_event(&e.payload),
                 event_type: e.payload.event_type().to_string(),
                 timestamp: e.timestamp.to_rfc3339(),
+                phase: then.phase,
+                number: if then.is_day() {
+                    then.day_number
+                } else {
+                    then.night_number()
+                },
                 payload,
             }
         })

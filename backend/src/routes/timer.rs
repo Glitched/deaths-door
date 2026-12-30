@@ -60,10 +60,17 @@ async fn fetch_timer(State(state): State<AppState>) -> Json<TimerStateResponse> 
     })
 }
 
-/// Set the timer to a specific number of seconds and start it.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct SetQuery {
+    /// `false` leaves it running or stopped, as it was.
+    pub start: Option<bool>,
+}
+
+/// Set the timer to a specific number of seconds and, unless told not to,
+/// start it.
 #[utoipa::path(
     method(get, post), path = "/timer/set/{seconds}", tag = "Timer",
-    params(("seconds" = i64, Path, description = "Seconds to set, 0..=3600")),
+    params(("seconds" = i64, Path, description = "Seconds to set, 0..=3600"), SetQuery),
     responses(
         (status = 200, description = "Timer set", body = TimerOperationResponse),
         (status = 400, description = "out of range")
@@ -72,13 +79,16 @@ async fn fetch_timer(State(state): State<AppState>) -> Json<TimerStateResponse> 
 async fn set_timer(
     State(state): State<AppState>,
     Path(seconds): Path<i64>,
+    Query(query): Query<SetQuery>,
 ) -> AppResult<Json<TimerOperationResponse>> {
     validate_timer_seconds(seconds, false)?;
     state.timer.set_seconds(seconds).await;
-    state.timer.set_is_running(true).await;
+    if query.start.unwrap_or(true) {
+        state.timer.set_is_running(true).await;
+    }
     Ok(Json(TimerOperationResponse {
         status: "success".to_string(),
-        is_running: true,
+        is_running: state.timer.get_is_running().await,
         seconds,
     }))
 }

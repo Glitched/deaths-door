@@ -18,6 +18,7 @@ pub mod game_manager;
 pub mod game_state;
 pub mod lighting;
 pub mod lock;
+pub mod looks;
 pub mod night_info;
 pub mod night_step;
 pub mod player;

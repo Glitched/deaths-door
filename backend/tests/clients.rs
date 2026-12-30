@@ -403,3 +403,26 @@ async fn the_spec_describes_every_reply() {
         assert!(schemas.contains_key(name), "missing schema {name}");
     }
 }
+
+/// The first reader opens a game when none is open. That must not replace one
+/// that another device starts at the same moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_game_started_as_the_server_wakes_is_kept() {
+    for _ in 0..200 {
+        let app = test_app();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let app = app.clone();
+                tokio::spawn(async move { state(&app).await })
+            })
+            .collect();
+        let started = json!({ "script_name": "sects_and_violets" });
+        let (status, _) = post(&app, "/game/new", started).await;
+        assert_eq!(status, StatusCode::OK);
+        for reader in readers {
+            reader.await.unwrap();
+        }
+        let script = get_ok(&app, "/game/script/name").await;
+        assert_eq!(script, "sects_and_violets");
+    }
+}

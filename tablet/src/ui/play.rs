@@ -1,0 +1,1086 @@
+//! A game in progress: the server's state, what the storyteller has open, and
+//! what each press does to the game.
+
+mod day;
+mod rewind;
+mod setup;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use deaths_door::game_state::Phase;
+use deaths_door::night_info::NightStepOut;
+use deaths_door::player::PlayerOut;
+use deaths_door::routes::game::{GameStateBase, GameStateResponse};
+use deaths_door::status_effect::PlayerId;
+use gpui::{ActivityGuard, Bounds, Context, Pixels, ScrollHandle, Task};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::compose::Compose;
+use super::marks::Pointing;
+use super::rewind::{Before, Rewind};
+use super::setup::Setup;
+use super::sheet::Leaf;
+use super::story::Story;
+use super::today::{Page, Today, View};
+use super::turn::{self, Draft, Edit, Face, Picks, Turn, picked};
+use super::{Act, App, SETTLE, sheet};
+use crate::link::{Request, Update};
+use crate::session::Session;
+
+/// What covers part or all of the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Over {
+    Nothing,
+    /// A player is looking at this. Only a hold closes it.
+    Card(Face),
+    /// Black, until the player who saw a card has closed their eyes.
+    Asleep,
+    Sheet(PlayerId),
+    Edit(Edit),
+    /// The address for the TV.
+    Tv,
+    /// What a character does, beside its name.
+    Rule(String, Bounds<Pixels>),
+    /// Every character, or one of them.
+    Characters(Option<String>),
+    /// A card that is being made.
+    Compose(Compose),
+    /// Someone says they are the Slayer.
+    Shot(Shot),
+}
+
+/// A Slayer's shot, real or not. They all look the same.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub by: PlayerId,
+    pub to: Option<PlayerId>,
+    /// The storyteller has it end the other way.
+    pub turned: bool,
+    /// It killed, and the town knows.
+    pub told: bool,
+}
+
+/// The journal, on its way to the clipboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Copied {
+    #[default]
+    No,
+    Yes,
+    Failed,
+}
+
+/// Where the night is, when it isn't simply at the server's step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Step,
+    /// Telling a Minion that they are the Imp now.
+    NewImp {
+        old: String,
+        new: String,
+    },
+    /// Every step is done. The server would begin the day at its "Dawn".
+    Dawn,
+}
+
+type Drafts = HashMap<String, Draft>;
+
+/// Enough to undo what came after.
+#[derive(Clone)]
+pub struct Checkpoint {
+    version: i64,
+    drafts: Drafts,
+    place: Place,
+    today: Today,
+    /// Hands were being counted, which the server doesn't rewind.
+    counting: bool,
+}
+
+/// A change that didn't happen.
+pub struct Failed {
+    /// "Undo"
+    pub what: String,
+    pub why: String,
+    left: Vec<Request>,
+    then: Then,
+    /// It can be taken back.
+    marked: bool,
+}
+
+/// What follows once the server has made a change.
+#[derive(Clone)]
+enum Then {
+    Nothing,
+    /// It isn't a change to the game itself: a hand in an open vote, or the
+    /// timer. Nothing has to wait for it.
+    Aside,
+    /// Go to the step after this one.
+    Next(String),
+    Place(Place),
+    /// This death was announced.
+    Announced(String),
+    /// Go to this part of the day.
+    View(View),
+    /// The Slayer's shot killed.
+    Told,
+    /// The new game's characters were dealt.
+    Dealt,
+    Restore(Box<Checkpoint>),
+    /// The game went back to this version.
+    WentBack(i64, Box<Before>),
+    PutBack(Box<Before>),
+}
+
+pub struct Game {
+    id: usize,
+    /// Where the plan of a new game is kept.
+    folder: PathBuf,
+    /// A new game, while it is being set up.
+    setup: Option<Box<Setup>>,
+    pub session: Session,
+    pub state: Option<Rc<GameStateResponse>>,
+    /// Why the connection is down, while it is.
+    pub lost: Option<String>,
+    pub failed: Option<Failed>,
+    /// The page for the TV. Looked up again now and then, as the network changes.
+    pub tv_url: Option<String>,
+    pub over: Over,
+    /// What is in place of an open sheet.
+    pub leaf: Leaf,
+    /// A card of the storyteller's own on its way: who sees it, and how the
+    /// journal puts it.
+    pub own_card: Option<(String, String)>,
+    pub place: Place,
+    pub drafts: Drafts,
+    pub today: Today,
+    /// Secrets that show by day, until this ends.
+    pub peek: Option<Task<()>>,
+    /// How each player's game ended, by name, once it is over.
+    pub fates: HashMap<String, String>,
+    pub copied: Copied,
+    /// What has happened, while something on the screen tells it.
+    pub story: Option<Rc<Story>>,
+    /// The point in the game it was read at.
+    story_at: Option<Uuid>,
+    /// Why it couldn't be read.
+    pub unread: Option<String>,
+    /// Going back in the game, while that is open.
+    pub rewind: Option<Box<Rewind>>,
+    /// A game and the copy of it that was gone back in.
+    versions: Option<[Uuid; 2]>,
+    past: Vec<Checkpoint>,
+    /// This press can be taken back.
+    marked: bool,
+    /// Changes on their way.
+    pending: usize,
+    /// The same, for hands and the timer.
+    aside: usize,
+    /// What the main button does, and since when.
+    meaning: (String, Option<Instant>),
+    /// Where the hand came from, is going, and since when.
+    pub hand: Option<(Pointing, Pointing, Instant)>,
+    pub row: ScrollHandle,
+    /// The step the row at the top was last moved to.
+    pub row_at: Option<usize>,
+    /// Ends with the game.
+    _follow: Task<()>,
+    _watch_network: Task<()>,
+    _awake: Task<Option<ActivityGuard>>,
+}
+
+impl Game {
+    pub fn new(id: usize, session: Session, folder: PathBuf, cx: &mut Context<App>) -> Self {
+        let updates = session.updates.clone();
+        let follow = cx.spawn(async move |app, cx| {
+            while let Ok(update) = updates.recv().await {
+                let shown = app.update(cx, |app, cx| {
+                    if let Some(game) = app.game_mut() {
+                        match update {
+                            Update::Game(state) => game.accept(*state, cx),
+                            Update::Lost(reason) => game.lost = Some(reason),
+                        }
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        });
+        let watch_network = cx.spawn(async move |app, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let checked = app.update(cx, |app, cx| {
+                    if let Some(game) = app.game_mut() {
+                        let url = game.session.tv_url();
+                        if url != game.tv_url {
+                            game.tv_url = url;
+                            cx.notify();
+                        }
+                    }
+                });
+                if checked.is_err() {
+                    return;
+                }
+            }
+        });
+        // The TV and other devices depend on this one while it hosts, and the
+        // storyteller shouldn't have to unlock it between turns either way.
+        let awake = cx.prevent_idle_sleep("A game is being played");
+        let awake = cx.spawn(async move |_, _| match awake.await {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!("deaths-door: can't keep the tablet awake: {error}");
+                None
+            }
+        });
+        Self {
+            id,
+            folder,
+            setup: None,
+            tv_url: session.tv_url(),
+            session,
+            state: None,
+            lost: None,
+            failed: None,
+            over: Over::Tv,
+            leaf: Leaf::Nothing,
+            own_card: None,
+            place: Place::Step,
+            drafts: Drafts::new(),
+            today: Today::default(),
+            peek: None,
+            fates: HashMap::new(),
+            copied: Copied::No,
+            story: None,
+            story_at: None,
+            unread: None,
+            rewind: None,
+            versions: None,
+            past: Vec::new(),
+            marked: false,
+            pending: 0,
+            aside: 0,
+            meaning: (String::new(), None),
+            hand: None,
+            row: ScrollHandle::new(),
+            row_at: None,
+            _follow: follow,
+            _watch_network: watch_network,
+            _awake: awake,
+        }
+    }
+
+    /// Take a state from the server, unless a newer one is already shown.
+    fn accept(&mut self, state: GameStateResponse, cx: &mut Context<App>) {
+        let old = self.state.take();
+        if let Some(old) = &old {
+            let (was, is) = (&old.base, &state.base);
+            // A server that restarted counts from the beginning again.
+            if state.revision < old.revision && self.lost.is_none() {
+                self.state = Some(old.clone());
+                return;
+            }
+            let night = |game: &GameStateBase| (game.game_id, game.day_number, game.phase);
+            if night(was) != night(is) {
+                self.drafts.clear();
+                self.place = Place::Step;
+                // A card stays up: whoever is looking mustn't see the rest.
+                self.own_card = None;
+                if matches!(self.over, Over::Asleep | Over::Compose(_)) {
+                    self.over = Over::Nothing;
+                }
+                self.new_day(is, was.phase == Phase::Night);
+            }
+            // Someone else changed the game, and an undo would take theirs too.
+            let foreign = self.pending == 0 && was.version != is.version;
+            if was.game_id != is.game_id || foreign {
+                self.past.clear();
+            }
+            if foreign && let Some(rewind) = &mut self.rewind {
+                rewind.undone.clear();
+            }
+            let about = match &self.over {
+                Over::Sheet(player) => Some(*player),
+                Over::Compose(card) => Some(card.to),
+                _ => None,
+            };
+            if about.is_some_and(|player| !is.players.iter().any(|p| p.id == player)) {
+                self.over = Over::Nothing;
+            }
+            // The name it belongs to has gone.
+            let moved = was.phase != is.phase || was.current_night_step != is.current_night_step;
+            if moved && matches!(self.over, Over::Rule(..)) {
+                self.over = Over::Nothing;
+            }
+            // Another device recorded the vote, or cancelled it.
+            if old.vote_in_progress.is_some() && state.vote_in_progress.is_none() && foreign {
+                self.today.new_nomination();
+                self.today.view = View::Counted;
+            }
+        } else {
+            self.new_day(&state.base, false);
+            self.pick_up_setup(&state.base, cx);
+        }
+        let same = old.as_ref();
+        let same = same.filter(|old| old.base.game_id == state.base.game_id);
+        self.note_looks(same.map_or(&[], |old| &old.saw_role), &state);
+        let ended = |state: &GameStateResponse| (state.base.game_id, state.base.winner);
+        let over = state.base.winner.is_some();
+        if over && old.is_none_or(|old| ended(&old) != ended(&state)) {
+            self.look_back(cx);
+        }
+        // One on its way from before the timer was set still has the old time.
+        if self.aside == 0 {
+            self.today.timer = self.today.timer.max(state.timer.seconds);
+        }
+        self.lost = None;
+        self.state = Some(Rc::new(state));
+        self.follow_vote();
+        self.follow_setup();
+        self.follow_story(cx);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        let events = self.state.as_ref().is_some_and(|s| s.base.version > 1);
+        !self.past.is_empty() || events
+    }
+
+    /// Before a change, so that it can be undone.
+    fn mark(&mut self) {
+        if let Some(here) = self.checkpoint() {
+            self.marked = true;
+            self.past.push(here);
+        }
+    }
+
+    /// How everything is now.
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        let state = self.state.as_ref()?;
+        Some(Checkpoint {
+            version: state.base.version,
+            drafts: self.drafts.clone(),
+            place: self.place.clone(),
+            today: self.today.clone(),
+            counting: state.vote_in_progress.is_some(),
+        })
+    }
+
+    fn send(&mut self, what: &str, requests: Vec<Request>, then: Then, cx: &mut Context<App>) {
+        let aside = matches!(then, Then::Aside);
+        *self.under_way(aside) += 1;
+        self.failed = None;
+        let (id, what, marked) = (self.id, what.to_string(), self.marked);
+        let reply = self.session.send(requests);
+        cx.spawn(async move |app, cx| {
+            let reply = reply.recv().await;
+            let _ = app.update(cx, |app, cx| {
+                let Some(game) = app.game_mut().filter(|game| game.id == id) else {
+                    return;
+                };
+                match reply {
+                    Ok(Ok(state)) => {
+                        game.accept(state, cx);
+                        *game.under_way(aside) -= 1;
+                        game.follow_up(then, cx);
+                        game.follow_vote();
+                        game.follow_setup();
+                    }
+                    Ok(Err(failure)) => {
+                        *game.under_way(aside) -= 1;
+                        game.failed = Some(Failed {
+                            what,
+                            why: failure.reason,
+                            left: failure.left,
+                            then,
+                            marked,
+                        });
+                        game.follow_setup();
+                    }
+                    Err(_) => *game.under_way(aside) -= 1,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn under_way(&mut self, aside: bool) -> &mut usize {
+        if aside {
+            &mut self.aside
+        } else {
+            &mut self.pending
+        }
+    }
+
+    fn follow_up(&mut self, then: Then, cx: &mut Context<App>) {
+        match then {
+            Then::Nothing | Then::Aside => {}
+            Then::Next(from) => self.next(&from, cx),
+            Then::Place(place) => self.place = place,
+            Then::Announced(name) => self.today.announced(name),
+            Then::View(View::Nominate) => self.today.new_nomination(),
+            Then::View(view) => self.today.view = view,
+            Then::Told => {
+                if let Over::Shot(shot) = &mut self.over {
+                    shot.told = true;
+                }
+            }
+            Then::Dealt => self.was_dealt(),
+            Then::Restore(checkpoint) => self.restore(*checkpoint),
+            Then::WentBack(version, before) => self.went_back(version, *before),
+            Then::PutBack(before) => self.was_put_back(*before),
+        }
+    }
+
+    /// Everything the server doesn't hold, as it was.
+    fn restore(&mut self, before: Checkpoint) {
+        self.drafts = before.drafts;
+        self.place = before.place;
+        self.today = before.today;
+        if let Over::Shot(shot) = &mut self.over {
+            shot.told = false;
+        }
+    }
+
+    fn post(
+        &mut self,
+        what: &str,
+        path: &'static str,
+        body: serde_json::Value,
+        cx: &mut Context<App>,
+    ) {
+        self.mark();
+        self.send(what, vec![Request::new(path, body)], Then::Nothing, cx);
+    }
+
+    /// The step being run, unless it is Dawn or the new Imp.
+    pub fn step<'a>(&self, game: &'a GameStateBase) -> Option<&'a NightStepOut> {
+        let mut steps = game.night_steps.iter();
+        steps.find(|s| s.step.name == game.current_night_step)
+    }
+
+    pub fn draft(&self, step: &NightStepOut) -> Draft {
+        self.drafts
+            .get(&step.step.name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The steps in the row at the top. A Scarlet Woman who took over tonight
+    /// is told right after the Imp, not at their own earlier step.
+    pub fn row_steps<'a>(&self, game: &'a GameStateBase) -> Vec<&'a NightStepOut> {
+        let told = self.drafts.get("Imp").and_then(|d| d.heir.as_ref());
+        let mut steps = turn::steps(game);
+        steps
+            .retain(|s| s.step.name != "Scarlet Woman" || told.is_none_or(|t| !s.wake.contains(t)));
+        steps
+    }
+
+    pub fn turn(&self, game: &GameStateBase) -> Turn {
+        match (&self.place, self.step(game)) {
+            (Place::NewImp { old, new }, _) => Turn::new_imp(game, old, new),
+            (Place::Step, Some(step)) if step.step.name != "Dawn" => {
+                Turn::new(game, step, &self.draft(step))
+            }
+            _ => {
+                let mut dying = Vec::new();
+                let mut unfinished = Vec::new();
+                for step in self.row_steps(game) {
+                    let draft = self.draft(step);
+                    let turn = Turn::new(game, step, &draft);
+                    let attacks = matches!(Picks::of(step), Picks::Attack(_) | Picks::Handover(_));
+                    let victims = turn.victims.iter().filter(|(_, dies)| *dies);
+                    dying.extend(victims.map(|(name, _)| name.clone()));
+                    if turn.waiting && !draft.done && (attacks || step.step.name == "Poisoner") {
+                        unfinished.push(turn.title);
+                    }
+                }
+                Turn::dawn(game, &dying, &unfinished)
+            }
+        }
+    }
+
+    /// The draft that goes with what is on the screen.
+    pub fn current_draft(&self, game: &GameStateBase) -> Draft {
+        match (&self.place, self.step(game)) {
+            (Place::NewImp { .. }, _) => self.drafts.get("New Imp").cloned().unwrap_or_default(),
+            (Place::Step, Some(step)) => self.draft(step),
+            _ => Draft::default(),
+        }
+    }
+
+    fn change_draft(&mut self, change: impl FnOnce(&mut Draft)) {
+        let name = match (&self.place, &self.state) {
+            (Place::NewImp { .. }, _) => "New Imp".to_string(),
+            (_, Some(state)) => state.base.current_night_step.clone(),
+            _ => return,
+        };
+        change(self.drafts.entry(name).or_default());
+    }
+
+    /// Note what the main button means now. A press just after it changed was
+    /// meant for what was there before.
+    pub fn means(&mut self, meaning: String, now: Instant) {
+        if self.meaning.0 != meaning {
+            self.meaning = (meaning, Some(now));
+        }
+    }
+
+    fn settled(&self, now: Instant) -> bool {
+        let since = self.meaning.1;
+        self.pending == 0 && since.is_none_or(|since| now.duration_since(since) >= SETTLE)
+    }
+
+    pub fn act(&mut self, act: Act, cx: &mut Context<App>) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let game = &state.base;
+        let now = cx.background_executor().now();
+        self.marked = false;
+        self.keep_peeking(&act, cx);
+        if self.setup.is_some() && self.over == Over::Nothing {
+            match act {
+                Act::Main if self.settled(now) => return self.main_of_setup(&state, cx),
+                Act::Undo => return self.undo_setup(cx),
+                Act::Setup(act) => return self.set_up(act, &state, cx),
+                Act::Tv | Act::TryAgain | Act::CloseError => {}
+                _ => return,
+            }
+        }
+        if self.rewind.is_some() && self.over == Over::Nothing {
+            match act {
+                Act::Main if self.settled(now) => return self.main_of_rewind(cx),
+                Act::Undo => return self.undo_last(cx),
+                Act::Rewind(act) => return self.rewind(act, cx),
+                Act::Peek | Act::TryAgain | Act::CloseError => {}
+                _ => return,
+            }
+        }
+        match act {
+            Act::FixMistake => self.open_rewind(cx),
+            Act::NewGame => self.new_game(cx),
+            Act::PlayAgain => self.play_again(game, cx),
+            Act::Tv => self.over = Over::Tv,
+            Act::Play | Act::CloseSheet => self.over = Over::Nothing,
+            Act::CloseError => {
+                let marked = self.failed.take().is_some_and(|failed| failed.marked);
+                // It didn't happen, so take back what was expected of it.
+                if let Some(before) = self.past.pop_if(|_| marked) {
+                    self.restore(before);
+                }
+            }
+            Act::TryAgain => {
+                if let Some(failed) = self.failed.take() {
+                    self.marked = failed.marked;
+                    self.send(&failed.what, failed.left, failed.then, cx);
+                }
+            }
+            Act::Undo => self.undo(&state, cx),
+            Act::Main if self.settled(now) => self.main(&state, cx),
+            Act::Back => self.back(game, cx),
+            Act::Go(step) => self.go(&step, cx),
+            Act::Dawn => self.leave(game, Then::Place(Place::Dawn), cx),
+            Act::Seat(player) => {
+                let player = game.players.iter().find(|p| p.id == player);
+                if let Some(player) = player {
+                    self.tap(&state, player, cx);
+                }
+            }
+            Act::Sheet(player) => {
+                self.over = Over::Sheet(player);
+                self.leaf = Leaf::Nothing;
+                self.follow_story(cx);
+            }
+            Act::Leaf(leaf) => {
+                let open = self.leaf == leaf;
+                self.leaf = if open { Leaf::Nothing } else { leaf };
+            }
+            Act::Become(name) => self.become_character(game, name, cx),
+            Act::Characters if self.settled(now) || self.over == Over::Nothing => {
+                self.over = Over::Characters(None);
+            }
+            Act::About(name) => self.over = Over::Characters(Some(name)),
+            Act::Compose(card) => self.over = Over::Compose(card),
+            Act::Answer(answer) => self.answer(game, answer),
+            Act::Dies(name, dies) => {
+                self.mark();
+                self.change_draft(|d| {
+                    d.dies.retain(|(decided, _)| *decided != name);
+                    d.dies.push((name, dies));
+                });
+            }
+            Act::Heir(name) => {
+                self.mark();
+                self.change_draft(|d| d.heir = Some(name));
+            }
+            Act::Mark(reminder) => self.change_draft(|d| {
+                let same = d.marking.as_ref() == Some(&reminder);
+                d.marking = (!same).then_some(reminder);
+            }),
+            Act::Edit(edit) => {
+                let open = self.over == Over::Edit(edit);
+                self.over = if open {
+                    Over::Nothing
+                } else {
+                    Over::Edit(edit)
+                };
+            }
+            Act::Pick(name) => self.pick(game, name, cx),
+            Act::Show => {
+                let turn = self.turn(game);
+                let draft = self.current_draft(game);
+                let face = turn.next_face(&draft).or(turn.faces.first()).cloned();
+                if let Some(face) = face {
+                    self.over = Over::Card(face);
+                }
+            }
+            // Another device began the day while the card was up.
+            Act::CloseCard if game.phase == Phase::Day => self.over = Over::Nothing,
+            Act::CloseCard => {
+                let shown = std::mem::replace(&mut self.over, Over::Asleep);
+                if let (Over::Card(face), None) = (shown, &self.own_card) {
+                    self.change_draft(|d| d.seen.push(face));
+                }
+            }
+            Act::ToSleep if self.settled(now) => {
+                self.over = Over::Nothing;
+                if let Some((name, shown)) = self.own_card.take() {
+                    let step = &game.current_night_step;
+                    let shown = json!({ "step": step, "players": [name], "shown": shown });
+                    return self.post("Noting that", "/game/night/shown", shown, cx);
+                }
+                let turn = self.turn(game);
+                if turn.next_face(&self.current_draft(game)).is_none() {
+                    self.finish(game, cx);
+                }
+            }
+            Act::Alive(alive) => self.on_sheet(
+                game,
+                "Changing that",
+                "/players/set_alive",
+                |p| (p.is_alive != alive).then(|| json!({ "name": p.name, "is_alive": alive })),
+                cx,
+            ),
+            Act::Evil(evil) => {
+                let side = if evil { "evil" } else { "good" };
+                self.on_sheet(
+                    game,
+                    "Changing that",
+                    "/players/set_alignment",
+                    |p| {
+                        (turn::is_evil(p) != evil)
+                            .then(|| json!({ "name": p.name, "alignment": side }))
+                    },
+                    cx,
+                );
+            }
+            Act::Reminder(reminder) => {
+                let Over::Sheet(id) = self.over else { return };
+                let on = game
+                    .players
+                    .iter()
+                    .any(|p| p.id == id && p.status_effects.contains(&reminder));
+                let path = if on {
+                    "/players/remove_status_effect"
+                } else {
+                    "/players/add_status_effect"
+                };
+                self.on_sheet(
+                    game,
+                    "The reminder",
+                    path,
+                    |p| Some(json!({ "name": p.name, "status_effect": reminder })),
+                    cx,
+                );
+            }
+            act => self.act_by_day(&state, act, now, cx),
+        }
+    }
+
+    fn on_sheet(
+        &mut self,
+        game: &GameStateBase,
+        what: &str,
+        path: &'static str,
+        body: impl FnOnce(&PlayerOut) -> Option<serde_json::Value>,
+        cx: &mut Context<App>,
+    ) {
+        let Over::Sheet(id) = self.over else { return };
+        let player = game.players.iter().find(|p| p.id == id);
+        if let Some(body) = player.and_then(body) {
+            self.post(what, path, body, cx);
+        }
+    }
+
+    /// Change who a player is. One who doesn't know it, like the Drunk, also
+    /// needs a character to believe in.
+    fn become_character(&mut self, game: &GameStateBase, name: String, cx: &mut Context<App>) {
+        let Over::Sheet(id) = self.over else { return };
+        let Some(player) = game.players.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let unaware = match std::mem::take(&mut self.leaf) {
+            Leaf::Believes(role) => Some(role),
+            _ if sheet::UNAWARE.contains(&name.as_str()) => {
+                self.leaf = Leaf::Believes(name);
+                return;
+            }
+            _ => None,
+        };
+        let reminder = unaware.map(|role| format!("Is the {role}"));
+        let has = |mark: &String| player.status_effects.contains(mark);
+        let body = |mark: &String| json!({ "name": player.name, "status_effect": mark });
+        let marks = sheet::UNAWARE.map(|role| format!("Is the {role}"));
+        let gone = marks
+            .iter()
+            .filter(|m| has(m) && reminder.as_ref() != Some(m));
+        let gone = gone.map(|m| Request::new("/players/remove_status_effect", body(m)));
+        let mut requests: Vec<Request> = gone.collect();
+        if player.character.name != name {
+            let mut body = json!({ "name": player.name, "character": name });
+            if reminder.is_some() && game.is_first_night {
+                // They are an Outsider, whatever they believe.
+                body["alignment"] = json!("good");
+            }
+            requests.push(Request::new("/players/set_character", body));
+        }
+        if let Some(mark) = reminder.filter(|mark| !has(mark)) {
+            requests.push(Request::new("/players/add_status_effect", body(&mark)));
+        }
+        if !requests.is_empty() {
+            self.mark();
+            self.send("Changing the character", requests, Then::Nothing, cx);
+        }
+    }
+
+    fn undo(&mut self, state: &GameStateResponse, cx: &mut Context<App>) {
+        let game = &state.base;
+        if self.pending > 0 {
+            return;
+        }
+        if matches!(self.over, Over::Edit(_)) {
+            self.over = Over::Nothing;
+        }
+        match self.past.pop() {
+            Some(before) => {
+                let mut requests = Vec::new();
+                if before.version < game.version {
+                    let to = json!({ "to_version": before.version });
+                    requests.push(Request::new("/game/rewind", to));
+                }
+                // A rewind drops an open vote.
+                let open = state.vote_in_progress.as_ref();
+                let open = open.filter(|_| requests.is_empty());
+                let same = before.counting == open.is_some();
+                requests.extend(before.recount(open));
+                if requests.is_empty() {
+                    self.restore(before);
+                } else if same && before.version == game.version {
+                    // Only a hand, which needn't wait for the server.
+                    self.restore(before);
+                    self.send("Undo", requests, Then::Aside, cx);
+                } else {
+                    self.send("Undo", requests, Then::Restore(Box::new(before)), cx);
+                }
+            }
+            None if game.version > 1 => {
+                let back = Request::new("/game/undo", json!({}));
+                self.send("Undo", vec![back], Then::Place(Place::Step), cx);
+            }
+            None => {}
+        }
+    }
+
+    fn main(&mut self, state: &GameStateResponse, cx: &mut Context<App>) {
+        let game = &state.base;
+        if let Over::Compose(compose) = &self.over {
+            let to = game.players.iter().find(|p| p.id == compose.to);
+            if let (Some(to), Some((face, says))) = (to, compose.card(game)) {
+                self.own_card = Some((to.name.clone(), says));
+                self.over = Over::Card(face);
+            }
+            return;
+        }
+        if game.winner.is_some() || game.phase == Phase::Day {
+            return self.main_by_day(state, cx);
+        }
+        let turn = self.turn(game);
+        if turn.next_face(&self.current_draft(game)).is_some() {
+            self.act(Act::Show, cx);
+        } else {
+            self.finish(game, cx);
+        }
+    }
+
+    /// The step is done: carry out what was chosen, note it, and move on.
+    fn finish(&mut self, game: &GameStateBase, cx: &mut Context<App>) {
+        let step = self.step(game).filter(|s| s.step.name != "Dawn");
+        match (self.place.clone(), step) {
+            (Place::NewImp { .. }, _) => {
+                self.place = Place::Step;
+                self.next("Imp", cx);
+            }
+            (Place::Step, Some(step)) => {
+                let name = step.step.name.clone();
+                self.leave(game, Then::Next(name), cx);
+            }
+            _ => {
+                self.mark();
+                let mut requests = self.outcomes(game);
+                requests.push(Request::new("/game/day/begin", json!({})));
+                self.send("Beginning the day", requests, Then::Nothing, cx);
+            }
+        }
+    }
+
+    /// Leave a step forwards. Its attack happens now, and it goes in the journal.
+    fn leave(&mut self, game: &GameStateBase, then: Then, cx: &mut Context<App>) {
+        let step = self.step(game).filter(|_| self.place == Place::Step);
+        let Some(step) = step else {
+            return self.follow_up(then, cx);
+        };
+        let draft = self.draft(step);
+        let turn = Turn::new(game, step, &draft);
+        self.mark();
+        let mut requests = self.outcome(game, step);
+        let record = turn.record.filter(|r| draft.recorded.as_ref() != Some(r));
+        if let Some(shown) = record {
+            let body = json!({ "step": step.step.name, "players": step.wake, "shown": shown });
+            requests.push(Request::new("/game/night/shown", body));
+            self.change_draft(|d| d.recorded = Some(shown));
+        }
+        if requests.is_empty() {
+            self.past.pop();
+            return self.follow_up(then, cx);
+        }
+        let then = match (then, turn.heir, step.wake.first()) {
+            (Then::Next(_), Some(new), Some(old)) => {
+                let old = old.clone();
+                Then::Place(Place::NewImp { old, new })
+            }
+            (then, ..) => then,
+        };
+        self.send("That", requests, then, cx);
+    }
+
+    /// Everything chosen tonight that hasn't happened yet.
+    fn outcomes(&mut self, game: &GameStateBase) -> Vec<Request> {
+        let steps = self.row_steps(game);
+        steps
+            .into_iter()
+            .flat_map(|step| self.outcome(game, step))
+            .collect()
+    }
+
+    /// What a step's choice leads to, once: deaths, a new Imp, a moved reminder.
+    fn outcome(&mut self, game: &GameStateBase, step: &NightStepOut) -> Vec<Request> {
+        let draft = self.draft(step);
+        if draft.done {
+            return Vec::new();
+        }
+        let turn = Turn::new(game, step, &draft);
+        let mut requests = Vec::new();
+        for (name, dies) in &turn.victims {
+            if *dies {
+                let body = json!({ "name": name, "is_alive": false });
+                requests.push(Request::new("/players/set_alive", body));
+            }
+        }
+        if let Some(heir) = &turn.heir {
+            let body = json!({ "name": heir, "character": "Imp" });
+            requests.push(Request::new("/players/set_character", body));
+        }
+        if let (Picks::Handover(reminder), [to]) =
+            (Picks::of(step), picked(game, step, &draft).as_slice())
+        {
+            let had = turn::marked(game, step, reminder);
+            if had != [*to] {
+                let body = |name: &str| json!({ "name": name, "status_effect": reminder, "source": step.wake.first() });
+                let gone = had.iter().map(|name| body(name));
+                requests.extend(gone.map(|b| Request::new("/players/remove_status_effect", b)));
+                requests.push(Request::new("/players/add_status_effect", body(to)));
+            }
+        }
+        if !requests.is_empty() {
+            let draft = self.drafts.entry(step.step.name.clone()).or_default();
+            draft.done = true;
+            draft.heir = turn.heir;
+            draft.by = step.wake.first().cloned();
+        }
+        requests
+    }
+
+    fn next(&mut self, from: &str, cx: &mut Context<App>) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let all = &state.base.night_steps;
+        let Some(at) = all.iter().position(|s| s.step.name == from) else {
+            return;
+        };
+        let next = all[at + 1..].iter().find(|s| s.skip.is_none());
+        match next.map(|s| s.step.name.as_str()) {
+            Some("Dawn") | None => self.place = Place::Dawn,
+            Some(name) => self.go(name, cx),
+        }
+    }
+
+    /// Bookmark a step. Moving about isn't something to undo.
+    fn go(&mut self, step: &str, cx: &mut Context<App>) {
+        self.place = Place::Step;
+        if matches!(self.over, Over::Edit(_)) {
+            self.over = Over::Nothing;
+        }
+        let here = self
+            .state
+            .as_ref()
+            .map(|s| s.base.current_night_step.as_str());
+        if here != Some(step) {
+            let request = Request::new("/game/night/phase/step", json!({ "step": step }));
+            self.send("Going there", vec![request], Then::Nothing, cx);
+        }
+    }
+
+    fn back(&mut self, game: &GameStateBase, cx: &mut Context<App>) {
+        if self.pending > 0 || game.phase == Phase::Day {
+            return;
+        }
+        let steps = self.row_steps(game);
+        let names: Vec<&str> = steps.iter().map(|s| s.step.name.as_str()).collect();
+        let at = names.iter().position(|n| *n == game.current_night_step);
+        match (&self.place, at) {
+            (Place::Dawn, _) | (Place::NewImp { .. }, _) => self.place = Place::Step,
+            (Place::Step, Some(at)) if at > 0 => self.go(names[at - 1], cx),
+            _ => {}
+        }
+    }
+
+    /// A name in the circle was tapped.
+    fn tap(&mut self, state: &GameStateResponse, player: &PlayerOut, cx: &mut Context<App>) {
+        let game = &state.base;
+        if game.winner.is_some() || game.phase == Phase::Day {
+            return self.tap_by_day(state, player, cx);
+        }
+        let Some(step) = self.step(game).filter(|_| self.place == Place::Step) else {
+            return;
+        };
+        let draft = self.draft(step);
+        let turn = Turn::new(game, step, &draft);
+        if !turn.takes(&player.name) {
+            return;
+        }
+        let source = step.wake.first();
+        if let Some(mark) = turn.marks.iter().find(|m| m.active) {
+            let had = turn::marked(game, step, &mark.reminder);
+            let mut requests = move_reminder(&mark.reminder, had, player, source, 1);
+            // Two marks of one step are never on the same player.
+            let others = turn.marks.iter().filter(|m| m.reminder != mark.reminder);
+            for other in others.filter(|m| m.on.as_ref() == Some(&player.name)) {
+                let body = reminder_on(&player.name, &other.reminder, source);
+                requests.insert(0, Request::new("/players/remove_status_effect", body));
+            }
+            self.mark();
+            self.change_draft(|d| d.marking = None);
+            self.send("That choice", requests, Then::Nothing, cx);
+            return;
+        }
+        match Picks::of(step) {
+            Picks::None => {}
+            Picks::Reminder(reminder, count) => {
+                let had = turn::marked(game, step, reminder);
+                self.mark();
+                let requests = move_reminder(reminder, had, player, source, count);
+                self.send("That choice", requests, Then::Nothing, cx);
+            }
+            picks => {
+                let count = picks.count();
+                if draft.done {
+                    return;
+                }
+                self.mark();
+                self.change_draft(|d| {
+                    match d.picks.iter().position(|p| *p == player.id) {
+                        Some(at) => {
+                            d.picks.remove(at);
+                        }
+                        None => d.picks.push(player.id),
+                    }
+                    // One too many replaces the first.
+                    if d.picks.len() > count {
+                        d.picks.remove(0);
+                    }
+                    d.dies.clear();
+                    d.heir = None;
+                });
+            }
+        }
+    }
+
+    fn answer(&mut self, game: &GameStateBase, answer: turn::Answer) {
+        let Some(step) = self.step(game) else { return };
+        let draft = self.draft(step);
+        let basis = turn::basis(step, &picked(game, step, &draft));
+        if let Some(basis) = basis {
+            self.mark();
+            self.change_draft(|d| d.answer = Some((basis, answer)));
+        }
+    }
+
+    /// A character was chosen, for the card or as a bluff.
+    fn pick(&mut self, game: &GameStateBase, name: String, cx: &mut Context<App>) {
+        match self.over {
+            Over::Edit(Edit::Character) => {
+                self.answer(game, turn::Answer::Character(name));
+                self.over = Over::Nothing;
+            }
+            Over::Edit(Edit::Bluffs) => {
+                let mut bluffs: Vec<&str> =
+                    game.demon_bluffs.iter().map(|b| b.name.as_str()).collect();
+                match bluffs.iter().position(|b| *b == name) {
+                    Some(at) => {
+                        bluffs.remove(at);
+                    }
+                    None => bluffs.push(&name),
+                }
+                if bluffs.len() > 3 {
+                    bluffs.remove(0);
+                }
+                self.post(
+                    "Changing the bluffs",
+                    "/game/bluffs",
+                    json!({ "bluffs": bluffs }),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reminder_on(name: &str, reminder: &str, source: Option<&String>) -> serde_json::Value {
+    json!({ "name": name, "status_effect": reminder, "source": source })
+}
+
+/// Toggle a reminder on `player`, taking it off someone if too many have it.
+fn move_reminder(
+    reminder: &str,
+    had: Vec<&str>,
+    player: &PlayerOut,
+    source: Option<&String>,
+    count: usize,
+) -> Vec<Request> {
+    let request = |path, name| Request::new(path, reminder_on(name, reminder, source));
+    let remove = |name| request("/players/remove_status_effect", name);
+    if had.contains(&player.name.as_str()) {
+        return vec![remove(&player.name)];
+    }
+    let extra = (had.len() + 1).saturating_sub(count);
+    let mut requests: Vec<Request> = had.into_iter().take(extra).map(remove).collect();
+    requests.push(request("/players/add_status_effect", &player.name));
+    requests
+}

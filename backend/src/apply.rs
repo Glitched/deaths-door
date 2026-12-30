@@ -11,6 +11,7 @@ use crate::game_state::{
     JudgeRuling, NominationOutcome, NominationRecord, Phase, PlayerState, ShownRecord,
     StepTransition,
 };
+use crate::player::{Death, DeathCause};
 use crate::status_effect::{PlayerId, StatusEffect, IS_THE_LUNATIC};
 
 /// Remove the first role matching `name` (case-insensitive) from `roles`.
@@ -173,6 +174,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                 next.update_player(player_name, |p| {
                     p.is_alive = true;
                     p.secretly_alive = false;
+                    p.death = None;
                 });
                 if let Some(id) = state.player_id(player_name) {
                     // A revived player has no death to announce.
@@ -180,7 +182,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                     next.day.deaths.retain(|p| *p != id);
                 }
             } else {
-                next.kill(player_name, *secretly_alive, true);
+                next.kill(player_name, *secretly_alive, None);
             }
             next.clear_effects(cleared_effects);
         }
@@ -326,13 +328,38 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                         .and_then(|n| state.player_id(n))
                         .filter(|id| state.is_true_category(*id, CharacterType::Minion)),
                 );
+                let dead_votes = if state.voudon_votes() {
+                    Vec::new()
+                } else {
+                    let dead = state.players.iter().filter(|p| !p.is_alive);
+                    dead.map(|p| p.id).collect()
+                };
                 next.nominations.push(NominationRecord {
+                    judge: *judge,
+                    threshold: state.execution_threshold() as u32,
+                    dead_votes,
                     player,
                     nominator: nominator.as_ref().and_then(|n| state.player_id(n)),
                     votes: *votes,
                     voters: ids(state, voters),
                     outcome,
                 });
+            }
+        }
+
+        EventPayload::NominationCorrected {
+            player_name,
+            voters,
+            votes,
+            outcomes,
+        } => {
+            let player = state.player_id(player_name);
+            if let Some(at) = state
+                .nominations
+                .iter()
+                .position(|n| Some(n.player) == player)
+            {
+                next.correct_nomination(at, ids(state, voters), *votes, outcomes);
             }
         }
 
@@ -352,7 +379,7 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
                     exiled: *exiled,
                 });
                 if *exiled {
-                    next.kill(player_name, false, false);
+                    next.kill(player_name, false, Some(DeathCause::Exiled));
                 }
             }
             next.clear_effects(cleared_effects);
@@ -373,8 +400,10 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
             // The block resolves whether or not the player died.
             next.clear_block();
             match result {
-                ExecutionResult::Died => next.kill(player_name, false, false),
-                ExecutionResult::AppearsDead => next.kill(player_name, true, false),
+                ExecutionResult::Died => next.kill(player_name, false, Some(DeathCause::Executed)),
+                ExecutionResult::AppearsDead => {
+                    next.kill(player_name, true, Some(DeathCause::Executed))
+                }
                 ExecutionResult::Survived => {}
             }
             next.clear_effects(cleared_effects);
@@ -397,6 +426,8 @@ pub fn apply(state: &GameState, event: &GameEvent) -> GameState {
         }),
 
         EventPayload::GameEnded { winner } => next.winner = Some(winner.clone()),
+
+        EventPayload::RolesRevealed { players } => next.revealed = ids(state, players),
     }
     next.version = state.version + 1;
     next.last_event = event.id;
@@ -443,10 +474,19 @@ impl GameState {
         }
     }
 
-    /// Mark a player dead. A night death stays secret until announced at dawn
-    /// if `can_be_secret`; other deaths are public as they happen. With
-    /// `secretly_alive` the player only registers as dead.
-    fn kill(&mut self, name: &str, secretly_alive: bool, can_be_secret: bool) {
+    /// Mark a player dead. A night death stays secret until announced
+    /// at dawn; one with a `cause`, such as an execution, is public as it
+    /// happens. With `secretly_alive` the player only registers as dead.
+    fn kill(&mut self, name: &str, secretly_alive: bool, cause: Option<DeathCause>) {
+        let night = self.phase == Phase::Night;
+        let death = Death {
+            cause: cause.unwrap_or(if night {
+                DeathCause::Night
+            } else {
+                DeathCause::Day
+            }),
+            number: self.day_number + u32::from(night),
+        };
         let Some(player) = self.players.iter_mut().find(|p| p.name == name) else {
             return;
         };
@@ -454,12 +494,15 @@ impl GameState {
         let seemed_alive = player.is_alive;
         let was_alive = player.is_truly_alive();
         player.is_alive = false;
+        if seemed_alive {
+            player.death = Some(death);
+        }
         player.secretly_alive = secretly_alive && was_alive;
         // Re-marking a dead player dead is not a new death.
         if was_alive && !self.day.deaths.contains(&id) {
             self.day.deaths.push(id);
         }
-        if seemed_alive && can_be_secret && self.phase == Phase::Night {
+        if seemed_alive && cause.is_none() && night {
             self.unannounced.push(id);
         } else if seemed_alive {
             self.day.learned_deaths.push(id);
@@ -468,6 +511,63 @@ impl GameState {
         if self.block.as_ref().is_some_and(|b| b.player == id) {
             self.block = None;
         }
+    }
+
+    /// Set whose hands were up in a nomination, and everything that follows:
+    /// dead votes, who is on the block, and whether a Demon voted.
+    fn correct_nomination(
+        &mut self,
+        at: usize,
+        voters: Vec<PlayerId>,
+        votes: u32,
+        outcomes: &[NominationOutcome],
+    ) {
+        let record = &mut self.nominations[at];
+        record.votes = votes;
+        let before = std::mem::replace(&mut record.voters, voters.clone());
+        let dead_votes = record.dead_votes.clone();
+        let changed = |id: &PlayerId| before.contains(id) != voters.contains(id);
+        for id in dead_votes.iter().filter(|id| changed(id)) {
+            if let Some(player) = self.players.iter_mut().find(|p| p.id == *id) {
+                player.has_used_dead_vote = voters.contains(id);
+            }
+        }
+
+        self.clear_block();
+        for (record, outcome) in self.nominations.iter_mut().zip(outcomes) {
+            record.outcome = *outcome;
+            match outcome {
+                NominationOutcome::OnTheBlock => {
+                    self.block = Some(BlockRecord {
+                        player: record.player,
+                        votes: Some(record.votes),
+                        forced: record.judge == Some(JudgeRuling::Pass),
+                    });
+                    self.tied_votes = None;
+                }
+                NominationOutcome::TieBlockEmptied => {
+                    self.block = None;
+                    self.tied_votes = Some(record.votes);
+                }
+                _ => {}
+            }
+        }
+        // Someone who died since isn't up for execution.
+        let died = |id| self.day.deaths.contains(&id);
+        if self.block.as_ref().is_some_and(|b| died(b.player)) {
+            self.block = None;
+        }
+
+        // A Demon at the time may be something else by now, so keep the others.
+        let voted = |id: &PlayerId| self.nominations.iter().any(|n| n.voters.contains(id));
+        let mut demons = std::mem::take(&mut self.day.demon_voters);
+        demons.retain(voted);
+        demons.extend(
+            (voters.iter().copied())
+                .filter(|id| !before.contains(id))
+                .filter(|id| self.is_true_category(*id, CharacterType::Demon)),
+        );
+        self.day.demon_voters = demons;
     }
 
     fn clear_block(&mut self) {

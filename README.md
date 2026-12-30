@@ -4,7 +4,7 @@ A tool to increase the production value when we host games of [Blood on the Cloc
 
 The backend ([Rust](https://www.rust-lang.org/) + [axum](https://github.com/tokio-rs/axum)) manages game state with event sourcing, provides a soundboard, controls DMX lighting, and pushes live updates via SSE and APNS.
 
-The frontend ([React](https://react.dev/) + [Vite](https://vite.dev/)) is a streaming overlay projected on a wall — countdown timer, player list, and vote threshold — designed to replace OBS scenes.
+The frontend ([React](https://react.dev/) + [Vite](https://vite.dev/)) is a streaming overlay projected on a wall — a countdown, the players as they sit, and votes as they are counted, dark at night — designed to replace OBS scenes.
 
 An iOS app (maintained separately) serves as the storyteller's primary remote control interface.
 
@@ -36,5 +36,4 @@ make build       # then: make run serves everything on :8000
 
 - Rust (stable, 1.94+) — install via [rustup](https://rustup.rs/)
 - Node.js 25+ (managed by [mise](https://mise.jdx.dev/))
-- Font [Help Me](https://www.dafont.com/help-me.font) (optional — falls back to Impact)
 - **Optional:** DMX USB interface for lighting effects

@@ -238,6 +238,14 @@ pub enum EventPayload {
         #[serde(default)]
         judge: Option<JudgeRuling>,
     },
+    /// Whose hands were up in one of today's nominations was corrected.
+    NominationCorrected {
+        player_name: String,
+        voters: Vec<String>,
+        votes: u32,
+        /// What each of the day's nominations comes to now, in order.
+        outcomes: Vec<NominationOutcome>,
+    },
     /// The town voted on exiling a traveler. Not an execution: anyone may
     /// support it and no dead votes are spent.
     ExileRecorded {
@@ -271,6 +279,10 @@ pub enum EventPayload {
     GameEnded {
         winner: String,
     },
+    /// Whose characters the projector shows after the game.
+    RolesRevealed {
+        players: Vec<String>,
+    },
 }
 
 impl EventPayload {
@@ -303,11 +315,13 @@ impl EventPayload {
             EventPayload::NightBegan { .. } => "night_began",
             EventPayload::DeathAnnounced { .. } => "death_announced",
             EventPayload::NominationRecorded { .. } => "nomination_recorded",
+            EventPayload::NominationCorrected { .. } => "nomination_corrected",
             EventPayload::ExileRecorded { .. } => "exile_recorded",
             EventPayload::PlayerExecuted { .. } => "player_executed",
             EventPayload::DayEnded => "day_ended",
             EventPayload::InfoShown { .. } => "info_shown",
             EventPayload::GameEnded { .. } => "game_ended",
+            EventPayload::RolesRevealed { .. } => "roles_revealed",
         }
     }
 }
@@ -521,6 +535,16 @@ pub fn describe_event(payload: &EventPayload) -> String {
                 voters.join(", ")
             )
         }
+        EventPayload::NominationCorrected {
+            player_name,
+            voters,
+            votes,
+            ..
+        } => format!(
+            "The vote on {player_name} was corrected: {votes} vote{} ({})",
+            if *votes == 1 { "" } else { "s" },
+            voters.join(", ")
+        ),
         EventPayload::ExileRecorded {
             player_name,
             votes,
@@ -561,6 +585,10 @@ pub fn describe_event(payload: &EventPayload) -> String {
             "good" => "Good wins!".to_string(),
             "evil" => "Evil wins!".to_string(),
             other => format!("Game over — {other} wins"),
+        },
+        EventPayload::RolesRevealed { players } => match players.as_slice() {
+            [] => "The characters were hidden".to_string(),
+            players => format!("Characters shown: {}", players.join(", ")),
         },
     }
 }

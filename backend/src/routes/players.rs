@@ -38,6 +38,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_player_names))
         .routes(routes!(get_roles_visibility))
         .routes(routes!(set_roles_visibility))
+        .routes(routes!(saw_role))
         .routes(routes!(add_status_effect))
         .routes(routes!(remove_status_effect))
 }
@@ -645,6 +646,38 @@ async fn set_roles_visibility(
         })
         .await?;
     Ok(Json(new_state.should_reveal_roles))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SawRoleRequest {
+    pub name: String,
+}
+
+/// Say that a player's role is on the screen of their phone.
+///
+/// Only for the player's own device, so the storyteller sees who has looked.
+#[utoipa::path(
+    post, path = "/players/saw_role", tag = "Players",
+    request_body = SawRoleRequest,
+    responses(
+        (status = 200, description = "Everyone who has looked", body = [String]),
+        (status = 400, description = "Roles aren't revealed"),
+        (status = 404, description = "Player not found")
+    )
+)]
+async fn saw_role(
+    State(state): State<AppState>,
+    AppJson(req): AppJson<SawRoleRequest>,
+) -> AppResult<Json<Vec<String>>> {
+    let game = state.manager.get_state().await?;
+    let player = get_player_or_404(&game, &req.name)?;
+    if !game.should_reveal_roles {
+        return Err(
+            AppError::bad_request("Roles aren't revealed").code(ErrorCode::RolesNotRevealed)
+        );
+    }
+    state.looks.add(game.game_id, player.id).await;
+    Ok(Json(state.looks.names(&game)))
 }
 
 /// When a reminder should be removed automatically.

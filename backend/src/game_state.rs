@@ -12,7 +12,7 @@ use crate::character::{Character, CharacterOut};
 use crate::character_type::CharacterType;
 use crate::events::{ClearedEffect, NextEffect};
 use crate::night_step::NightStep;
-use crate::player::PlayerOut;
+use crate::player::{Death, PlayerOut};
 use crate::script::Script;
 use crate::scripts::get_script_by_name;
 use crate::status_effect::{
@@ -82,6 +82,9 @@ pub struct Nomination {
     /// Everyone who voted.
     pub voters: Vec<String>,
     pub outcome: NominationOutcome,
+    /// Votes an execution needed at the time, before counting who was on the
+    /// block already.
+    pub threshold: u32,
 }
 
 /// A call to exile a traveler, resolved today.
@@ -121,6 +124,65 @@ pub struct NominationRecord {
     pub votes: u32,
     pub voters: Vec<PlayerId>,
     pub outcome: NominationOutcome,
+    pub judge: Option<JudgeRuling>,
+    pub threshold: u32,
+    /// Everyone whose vote then would have been their one dead vote. Empty with
+    /// a Voudon in play.
+    pub dead_votes: Vec<PlayerId>,
+}
+
+/// How the game looks to be over. A hint for the storyteller, never a ruling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    DemonDead,
+    TwoLeft,
+    SaintExecuted,
+    MayorHeldOut,
+    VortoxUnfed,
+}
+
+impl Ending {
+    pub fn winner(self) -> Alignment {
+        match self {
+            Ending::DemonDead | Ending::MayorHeldOut => Alignment::Good,
+            Ending::TwoLeft | Ending::SaintExecuted | Ending::VortoxUnfed => Alignment::Evil,
+        }
+    }
+
+    /// In a line, for the storyteller to read out.
+    pub fn why(self) -> &'static str {
+        match self {
+            Ending::DemonDead => "The Demon is dead.",
+            Ending::TwoLeft => "Only two players are left alive.",
+            Ending::SaintExecuted => "The Saint was executed.",
+            Ending::MayorHeldOut => "Three were left and nobody was executed, with a living Mayor.",
+            Ending::VortoxUnfed => "Nobody was executed, with a Vortox in play.",
+        }
+    }
+
+    /// With what could keep the game going.
+    fn hint(self) -> &'static str {
+        match self {
+            Ending::DemonDead => {
+                "The demon is dead — good may have won (unless a Scarlet Woman inherits)."
+            }
+            Ending::TwoLeft => "Only two players live and the demon stands — evil may have won.",
+            Ending::SaintExecuted => "The Saint was executed — evil may have won.",
+            Ending::MayorHeldOut => {
+                "Nobody was executed with three players alive and a living Mayor — good may \
+                 have won (unless the Mayor is drunk or poisoned)."
+            }
+            Ending::VortoxUnfed => "Nobody was executed with a Vortox in play — evil may have won.",
+        }
+    }
+}
+
+/// [`Ending`] as sent to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct GameOver {
+    pub winner: Alignment,
+    /// In a line, e.g. "The Demon is dead."
+    pub why: String,
 }
 
 /// [`Exile`] as stored in the state.
@@ -191,6 +253,8 @@ pub struct PlayerState {
     pub is_alive: bool,
     /// The player registers as dead but is really alive (a Zombuul).
     pub secretly_alive: bool,
+    /// When they first registered as dead.
+    pub death: Option<Death>,
     pub has_used_dead_vote: bool,
     pub status_effects: Vec<StatusEffect>,
 }
@@ -204,6 +268,7 @@ impl PlayerState {
             alignment,
             is_alive: true,
             secretly_alive: false,
+            death: None,
             has_used_dead_vote: false,
             status_effects: Vec::new(),
         }
@@ -309,6 +374,8 @@ pub struct GameState {
     /// Which team won ("good"/"evil"), once the storyteller has ended the game
     /// via `POST /game/end`. `None` while the game is running.
     pub winner: Option<String>,
+    /// Whose characters the projector shows, once the game is over.
+    pub revealed: Vec<PlayerId>,
     pub version: i64,
     /// The latest event. Unlike `version` it is never reused after a rewind, so
     /// it identifies this exact state of the game.
@@ -330,6 +397,17 @@ pub enum StepTransition {
 
 pub(crate) fn normalize(s: &str) -> String {
     s.trim().to_lowercase()
+}
+
+/// What `votes` do against the threshold and the count to beat, if any.
+fn resolve(votes: u32, threshold: u32, standing: Option<u32>) -> NominationOutcome {
+    if votes >= threshold && standing.is_none_or(|standing| votes > standing) {
+        NominationOutcome::OnTheBlock
+    } else if standing == Some(votes) {
+        NominationOutcome::TieBlockEmptied
+    } else {
+        NominationOutcome::BlockUnchanged
+    }
 }
 
 impl GameState {
@@ -357,6 +435,7 @@ impl GameState {
             shown: Vec::new(),
             before_dawn: None,
             winner: None,
+            revealed: Vec::new(),
             version: 0,
             last_event: Uuid::nil(),
         }
@@ -487,9 +566,15 @@ impl GameState {
                     votes: n.votes,
                     voters: self.names(&n.voters),
                     outcome: n.outcome,
+                    threshold: n.threshold,
                 })
             })
             .collect()
+    }
+
+    /// Whose characters the projector shows.
+    pub fn revealed_players(&self) -> Vec<String> {
+        self.names(&self.revealed)
     }
 
     pub fn exiles_today(&self) -> Vec<Exile> {
@@ -549,6 +634,7 @@ impl GameState {
             impairments: self.impairments(player),
             is_alive: player.is_alive,
             secretly_alive: player.secretly_alive,
+            death: player.death,
             has_used_dead_vote: player.has_used_dead_vote,
             living_neighbors: self.living_neighbors(player.id),
             status_effects: player.effect_names(),
@@ -740,25 +826,45 @@ impl GameState {
     /// without votes) is replaced by any threshold-meeting vote and can't be
     /// tied.
     pub fn resolve_votes(&self, votes: u32) -> NominationOutcome {
-        let standing = self.standing_votes();
-        let unknown_count_block = self.block.as_ref().is_some_and(|b| b.votes.is_none());
-        let beats_standing = unknown_count_block || standing.is_none_or(|current| votes > current);
-        if votes >= self.execution_threshold() as u32 && beats_standing {
-            NominationOutcome::OnTheBlock
-        } else if standing == Some(votes) {
-            NominationOutcome::TieBlockEmptied
-        } else {
-            NominationOutcome::BlockUnchanged
-        }
+        // With no count recorded there is nothing standing to beat or match.
+        resolve(
+            votes,
+            self.execution_threshold() as u32,
+            self.standing_votes(),
+        )
     }
 
-    /// A heads-up that the game may be over. The storyteller confirms with
-    /// `POST /game/end` — abilities like the Scarlet Woman can keep a game
-    /// going, so this is a hint, never a ruling.
-    pub fn game_over_hint(&self) -> Option<String> {
-        if self.winner.is_some() {
-            return None;
-        }
+    /// What today's nominations come to with `votes` for `player`'s: the
+    /// outcome of each, in order.
+    pub fn outcomes_with(&self, player: PlayerId, votes: u32) -> Vec<NominationOutcome> {
+        let mut standing = None;
+        let outcomes = self.nominations.iter().map(|n| {
+            let votes = if n.player == player { votes } else { n.votes };
+            let outcome = match n.judge {
+                Some(JudgeRuling::Pass) => NominationOutcome::OnTheBlock,
+                Some(JudgeRuling::Fail) => NominationOutcome::BlockUnchanged,
+                None => resolve(votes, n.threshold, standing),
+            };
+            if outcome != NominationOutcome::BlockUnchanged {
+                standing = Some(votes);
+            }
+            outcome
+        });
+        outcomes.collect()
+    }
+
+    /// Everyone who had a vote in one of today's nominations, to correct it.
+    pub fn could_vote_in(&self, nomination: &NominationRecord) -> Vec<String> {
+        let now = self.eligible_voters();
+        let could = self.players.iter().filter(|p| {
+            let alive_then = !self.voudon_votes() && !nomination.dead_votes.contains(&p.id);
+            nomination.voters.contains(&p.id) || alive_then || now.contains(&p.name)
+        });
+        could.map(|p| p.name.clone()).collect()
+    }
+
+    /// How the game looks to be over, if it does. Stays once a winner is recorded.
+    pub fn ending(&self) -> Option<Ending> {
         let demons: Vec<&PlayerState> = self
             .players
             .iter()
@@ -770,10 +876,18 @@ impl GameState {
         if demons.is_empty() {
             return None; // no demon in play (yet)
         }
+        let saint_executed = self.day.executions.iter().any(|e| {
+            let player = self.players.iter().find(|p| p.id == e.player);
+            e.result == ExecutionResult::Died
+                && player.is_some_and(|p| {
+                    p.acts_as("Saint") && !p.is_impaired() && !p.has_effect(IS_THE_DRUNK)
+                })
+        });
+        if saint_executed {
+            return Some(Ending::SaintExecuted);
+        }
         if demons.iter().all(|p| !p.is_truly_alive()) {
-            return Some(
-                "The demon is dead — good may have won (unless a Scarlet Woman inherits).".into(),
-            );
+            return Some(Ending::DemonDead);
         }
         let living_non_travelers = self
             .players
@@ -781,30 +895,39 @@ impl GameState {
             .filter(|p| p.is_truly_alive() && !self.is_traveler(p))
             .count();
         if living_non_travelers <= 2 {
-            return Some("Only two players live and the demon stands — evil may have won.".into());
+            return Some(Ending::TwoLeft);
         }
         if self.day.ended && self.day.executions.is_empty() {
             if demons
                 .iter()
                 .any(|p| p.is_truly_alive() && p.acts_as("Vortox"))
             {
-                return Some(
-                    "Nobody was executed with a Vortox in play — evil may have won.".into(),
-                );
+                return Some(Ending::VortoxUnfed);
             }
-            let mayor = self
-                .players
-                .iter()
-                .any(|p| p.is_alive && p.acts_as("Mayor") && !p.has_effect(IS_THE_DRUNK));
+            let mayor = self.players.iter().any(|p| {
+                p.is_alive && p.acts_as("Mayor") && !p.is_impaired() && !p.has_effect(IS_THE_DRUNK)
+            });
             if mayor && self.living_player_count() == 3 {
-                return Some(
-                    "Nobody was executed with three players alive and a living Mayor — good may \
-                     have won (unless the Mayor is drunk or poisoned)."
-                        .into(),
-                );
+                return Some(Ending::MayorHeldOut);
             }
         }
         None
+    }
+
+    /// The same for clients: who would win, and why.
+    pub fn game_over(&self) -> Option<GameOver> {
+        self.ending().map(|ending| GameOver {
+            winner: ending.winner(),
+            why: ending.why().to_string(),
+        })
+    }
+
+    /// A heads-up that the game may be over. The storyteller confirms with
+    /// `POST /game/end` — abilities like the Scarlet Woman can keep a game
+    /// going, so this is a hint, never a ruling.
+    pub fn game_over_hint(&self) -> Option<String> {
+        let open = self.ending().filter(|_| self.winner.is_none());
+        open.map(|ending| ending.hint().to_string())
     }
 
     // --- Night steps ---

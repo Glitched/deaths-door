@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,21 +12,31 @@ pub struct Settings {
     pub server: String,
 }
 
+const FILE: &str = "settings.json";
+
 impl Settings {
     /// The saved settings, or the defaults if there are none or they are damaged.
     pub fn load(folder: &Path) -> Self {
-        std::fs::read_to_string(folder.join("settings.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        load(folder, FILE).unwrap_or_default()
     }
 
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(folder)?;
-        let new = folder.join("settings.json.new");
-        std::fs::write(&new, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(new, folder.join("settings.json"))
+        save(folder, FILE, self)
     }
+}
+
+/// What was saved in a file of the app's folder. `None` if it is damaged.
+pub fn load<T: DeserializeOwned>(folder: &Path, file: &str) -> Option<T> {
+    let text = std::fs::read_to_string(folder.join(file)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Replace a file of the app's folder in one go, so it is never half written.
+pub fn save(folder: &Path, file: &str, what: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let new = folder.join(format!("{file}.new"));
+    std::fs::write(&new, serde_json::to_string_pretty(what)?)?;
+    std::fs::rename(new, folder.join(file))
 }
 
 /// `$DEATHS_DOOR_DATA`, or `~/.local/share/deaths-door`: saved games and settings.

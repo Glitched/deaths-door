@@ -4,6 +4,7 @@
 //! talks to the server over HTTP, so everything past [`session`] is the same.
 
 pub mod link;
+pub mod qr;
 pub mod session;
 pub mod settings;
 pub mod ui;

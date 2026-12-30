@@ -3,6 +3,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use axum::Router;
 use common::{
     add_player_with_role, add_roles, find_player, game_with_players, get, get_ok, get_text,
     new_game, post, post_ok, test_app,
@@ -518,6 +519,13 @@ async fn timer_endpoints() {
     let body = get_ok(&app, "/timer/add/-3600").await;
     assert_eq!(body["seconds"], 0);
 
+    // It can be set without starting it.
+    let body = get_ok(&app, "/timer/stop").await;
+    assert_eq!(body["is_running"], false);
+    let body = post_ok(&app, "/timer/set/180?start=false", json!({})).await;
+    assert_eq!(body["is_running"], false);
+    assert_eq!(body["seconds"], 180);
+
     // Start can set the countdown in the same call.
     let body = get_ok(&app, "/timer/start?seconds=120").await;
     assert_eq!(body["is_running"], true);
@@ -731,6 +739,43 @@ async fn auto_effects_toggle_individually_and_fire_on_game_events() {
     let state = get_ok(&app, "/game/state").await;
     assert_eq!(state["active_effect"]["scene"], "goodnight");
     assert!(state["active_effect"]["id"].as_u64().unwrap() > goodnight_id);
+}
+
+#[tokio::test]
+async fn the_state_says_when_and_how_players_died() {
+    let app = test_app();
+    let town = [
+        ("Alice", "Imp"),
+        ("Bob", "Chef"),
+        ("Cho", "Empath"),
+        ("Dee", "Slayer"),
+    ];
+    game_with_players(&app, &town).await;
+    let kill = |name: &str| json!({ "name": name, "is_alive": false });
+    let death = |state: &Value, seat: usize| state["players"][seat]["death"].clone();
+    let traveler = json!({ "name": "Eve", "traveler": "Beggar", "alignment": "good" });
+    post_ok(&app, "/players/add_traveler", traveler).await;
+
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/players/set_alive", kill("Bob")).await;
+    let exile = json!({ "player_name": "Eve", "voters": ["Alice", "Cho", "Dee"] });
+    post_ok(&app, "/game/nominations", exile).await;
+    post_ok(&app, "/game/day/end?player=Cho", json!({})).await;
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    // The night after day 1 is night 2.
+    post_ok(&app, "/players/set_alive", kill("Dee")).await;
+    let state = get_ok(&app, "/game/state").await;
+    assert_eq!(death(&state, 0), Value::Null);
+    let on = |cause: &str, number: u32| json!({ "cause": cause, "number": number });
+    assert_eq!(death(&state, 1), on("day", 1));
+    assert_eq!(death(&state, 2), on("executed", 1));
+    assert_eq!(death(&state, 3), on("night", 2));
+    assert_eq!(death(&state, 4), on("exiled", 1));
+
+    let revive = json!({ "name": "Dee", "is_alive": true });
+    post_ok(&app, "/players/set_alive", revive).await;
+    let state = get_ok(&app, "/game/state").await;
+    assert_eq!(death(&state, 3), Value::Null);
 }
 
 #[tokio::test]
@@ -1575,6 +1620,45 @@ async fn role_reveal_long_poll_unblocks_when_visibility_enabled() {
     let (status, body) = poller.await.unwrap();
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["character"]["name"], "Imp");
+}
+
+#[tokio::test]
+async fn phones_say_who_has_seen_their_role() {
+    let app = test_app();
+    game_with_players(&app, &[("Alice", "Imp"), ("Bob", "Chef")]).await;
+    let alice = json!({ "name": "Alice" });
+
+    // Nothing to see before roles are revealed, and asking isn't looking.
+    let (status, body) = post(&app, "/players/saw_role", alice.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "roles_not_revealed");
+    let shown = json!({ "should_reveal_roles": true });
+    post_ok(&app, "/players/set_visibility", shown).await;
+    get_ok(&app, "/players/name/Bob").await;
+    let before = get_ok(&app, "/game/state").await;
+    assert_eq!(before["saw_role"], json!([]));
+
+    post_ok(&app, "/players/saw_role", alice.clone()).await;
+    post_ok(&app, "/players/saw_role", alice).await;
+    let after = get_ok(&app, "/game/state").await;
+    assert_eq!(after["saw_role"], json!(["Alice"]));
+    // It isn't part of the game, so there is nothing to undo.
+    assert_eq!(after["version"], before["version"]);
+    assert!(after["revision"].as_u64() > before["revision"].as_u64());
+
+    let renamed = json!({ "name": "Alice", "new_name": "Alicia" });
+    post_ok(&app, "/players/rename", renamed).await;
+    assert_eq!(
+        get_ok(&app, "/game/state").await["saw_role"],
+        json!(["Alicia"])
+    );
+
+    let nobody = json!({ "name": "Nobody" });
+    let (status, _) = post(&app, "/players/saw_role", nobody).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    game_with_players(&app, &[("Alice", "Imp")]).await;
+    assert_eq!(get_ok(&app, "/game/state").await["saw_role"], json!([]));
 }
 
 #[tokio::test]
@@ -2563,4 +2647,244 @@ async fn reminders_can_last_several_days() {
         "{journal}"
     );
     assert!(journal.contains("- Fay lost Drunk 3"), "{journal}");
+}
+
+// --- For running a game from one screen ---
+
+const DEAL: [&str; 5] = ["Alice", "Bob", "Carol", "Dan", "Erin"];
+
+#[tokio::test]
+async fn a_whole_table_is_dealt_at_once() {
+    let app = test_app();
+    let request = json!({
+        "script_name": "trouble_brewing",
+        "players": DEAL,
+        "characters": ["Imp", "Baron", "Drunk", "Empath", "Monk"],
+        "believes": { "Drunk": "Chef" },
+        "bluffs": ["Soldier", "Mayor", "Slayer"],
+    });
+    let state = post_ok(&app, "/game/deal", request.clone()).await;
+    let players = state["players"].as_array().unwrap();
+    let names: Vec<_> = players.iter().map(|p| p["name"].clone()).collect();
+    assert_eq!(names, DEAL);
+    let mut held: Vec<_> = players
+        .iter()
+        .map(|p| p["character"]["name"].as_str().unwrap())
+        .collect();
+    held.sort();
+    assert_eq!(held, ["Baron", "Chef", "Empath", "Imp", "Monk"]);
+    let drunk = players.iter().find(|p| p["true_character"] == "Drunk");
+    let drunk = drunk.expect("one is the Drunk");
+    assert_eq!(drunk["character"]["name"], "Chef");
+    assert_eq!(drunk["character"]["alignment"], "good");
+    assert_eq!(state["included_roles"], json!([]));
+    assert_eq!(state["demon_bluffs"].as_array().unwrap().len(), 3);
+
+    // Nothing starts unless all of it is right.
+    let game = state["game_id"].clone();
+    for (key, wrong, status) in [
+        ("believes", json!({}), StatusCode::BAD_REQUEST),
+        (
+            "believes",
+            json!({ "Drunk": "Drunk" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("characters", json!(["Imp"]), StatusCode::BAD_REQUEST),
+        (
+            "characters",
+            json!(["Imp", "Baron", "Drunk", "Empath", "Clown"]),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "players",
+            json!(["Alice", "Alice", "Carol", "Dan", "Erin"]),
+            StatusCode::CONFLICT,
+        ),
+        ("bluffs", json!(["Nobody"]), StatusCode::NOT_FOUND),
+        ("script_name", json!("nonsense"), StatusCode::NOT_FOUND),
+    ] {
+        let mut request = request.clone();
+        request[key] = wrong;
+        let (got, body) = post(&app, "/game/deal", request).await;
+        assert_eq!(got, status, "{key}: {body}");
+    }
+    assert_eq!(get_ok(&app, "/game/state").await["game_id"], game);
+}
+
+/// Seven players on day 1, where four votes are needed.
+async fn a_day_of_seven(app: &Router) {
+    let players = [
+        ("Alice", "Imp"),
+        ("Bob", "Poisoner"),
+        ("Carol", "Saint"),
+        ("Dan", "Chef"),
+        ("Erin", "Empath"),
+        ("Finn", "Monk"),
+        ("Gus", "Soldier"),
+        ("Hal", "Virgin"),
+    ];
+    game_with_players(app, &players).await;
+    post_ok(
+        app,
+        "/players/set_alive",
+        json!({ "name": "Hal", "is_alive": false }),
+    )
+    .await;
+    post_ok(app, "/game/day/begin", json!({})).await;
+}
+
+#[tokio::test]
+async fn a_miscounted_vote_can_be_corrected() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let nominate = |name: &str, voters: Value| json!({ "player_name": name, "voters": voters });
+    let four = json!(["Alice", "Bob", "Carol", "Hal"]);
+    post_ok(&app, "/game/nominations", nominate("Dan", four.clone())).await;
+    let five = json!(["Alice", "Bob", "Carol", "Erin", "Finn"]);
+    let state = post_ok(&app, "/game/nominations", nominate("Erin", five)).await;
+    assert_eq!(state["chopping_block"]["player_name"], "Erin");
+    assert_eq!(state["nominations_today"][0]["threshold"], 4);
+    assert_eq!(
+        find_player(&state["players"], "Hal")["has_used_dead_vote"],
+        true
+    );
+
+    // Finn's hand was never up, which leaves a tie.
+    let correct = "/game/nominations/correct";
+    let tied = json!(["Alice", "Bob", "Carol", "Erin"]);
+    let state = post_ok(&app, correct, nominate("Erin", tied)).await;
+    assert_eq!(state["outcome"], "tie_block_emptied");
+    assert_eq!(state["chopping_block"], json!(null));
+    assert_eq!(state["tied_votes"], 4);
+
+    // Neither was Hal's, who gets the dead vote back. Erin now stands alone.
+    let three = json!(["Alice", "Bob", "Carol"]);
+    let state = post_ok(&app, correct, nominate("Dan", three)).await;
+    assert_eq!(state["outcome"], "block_unchanged");
+    assert_eq!(state["chopping_block"]["player_name"], "Erin");
+    assert_eq!(state["chopping_block"]["votes"], 4);
+    assert_eq!(state["tied_votes"], json!(null));
+    assert_eq!(
+        find_player(&state["players"], "Hal")["has_used_dead_vote"],
+        false
+    );
+
+    let (status, _) = post(&app, correct, nominate("Gus", json!([]))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // It is one event, so one undo.
+    let state = post_ok(&app, "/game/undo", json!({})).await;
+    assert_eq!(state["tied_votes"], 4);
+
+    post_ok(&app, "/game/day/end", json!({})).await;
+    let (status, body) = post(&app, correct, nominate("Dan", four)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "nominations_closed");
+}
+
+#[tokio::test]
+async fn a_correction_counts_who_was_alive_then() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let nomination = json!({ "player_name": "Dan", "voters": ["Alice", "Bob", "Carol", "Erin"] });
+    post_ok(&app, "/game/nominations", nomination).await;
+    // The threshold falls with this death, and Finn could still vote before.
+    let died = json!({ "name": "Finn", "is_alive": false });
+    post_ok(&app, "/players/set_alive", died).await;
+    let correction = json!({ "player_name": "Dan", "voters": ["Alice", "Bob", "Finn"] });
+    let state = post_ok(&app, "/game/nominations/correct", correction).await;
+    assert_eq!(state["chopping_block"], json!(null));
+    assert_eq!(
+        find_player(&state["players"], "Finn")["has_used_dead_vote"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn the_storyteller_can_overrule_the_block() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let votes = json!({ "player_name": "Dan", "voters": ["Alice", "Bob", "Carol", "Erin"] });
+    post_ok(&app, "/game/nominations", votes).await;
+    let state = post_ok(&app, "/game/day/end?nobody=true", json!({})).await;
+    assert_eq!(state["executed"], json!(null));
+    assert_eq!(state["nominations_closed"], true);
+    assert_eq!(find_player(&state["players"], "Dan")["is_alive"], true);
+
+    post_ok(&app, "/game/undo", json!({})).await;
+    let (status, _) = post(&app, "/game/day/end?nobody=true&player=Dan", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post(&app, "/game/day/end?player=Zed", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let state = post_ok(&app, "/game/day/end?player=Carol", json!({})).await;
+    assert_eq!(state["executed"], "Carol");
+    // Asking again is safe, but the day only ends once.
+    let again = post_ok(&app, "/game/day/end?player=Carol", json!({})).await;
+    assert_eq!(again["version"], state["version"]);
+    let (status, _) = post(&app, "/game/day/end?player=Dan", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Carol is the Saint.
+    assert_eq!(state["game_over"]["winner"], "evil");
+    assert_eq!(state["game_over"]["why"], "The Saint was executed.");
+    assert!(state["game_over_hint"].as_str().unwrap().contains("Saint"));
+}
+
+#[tokio::test]
+async fn a_poisoned_saint_can_be_executed() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let poisoned = json!({ "name": "Carol", "status_effect": "Poisoned" });
+    post_ok(&app, "/players/add_status_effect", poisoned).await;
+    let state = post_ok(&app, "/game/day/end?player=Carol", json!({})).await;
+    assert_eq!(state["game_over"], json!(null));
+}
+
+#[tokio::test]
+async fn characters_are_shown_one_by_one_after_the_game() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let (status, _) = post(&app, "/game/reveal", json!({ "players": ["Alice"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    post_ok(&app, "/game/end", json!({ "winner": "good" })).await;
+    let state = post_ok(&app, "/game/reveal", json!({ "players": ["Alice"] })).await;
+    assert_eq!(state["revealed_players"], json!(["Alice"]));
+    let (status, _) = post(&app, "/game/reveal", json!({ "players": ["Zed"] })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The wrong team was announced.
+    let state = post_ok(
+        &app,
+        "/game/end",
+        json!({ "winner": "evil", "change": true }),
+    )
+    .await;
+    assert_eq!(state["winner"], "evil");
+    assert_eq!(state["revealed_players"], json!(["Alice"]));
+    let (_, journal) = get_text(&app, "/game/journal").await;
+    assert!(journal.ends_with("**Evil wins!**\n"), "{journal}");
+    assert!(!journal.contains("Good wins"), "{journal}");
+}
+
+#[tokio::test]
+async fn history_says_which_day_or_night() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    let history = get_ok(&app, "/game/history").await;
+    let when: Vec<_> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .take(3)
+        .map(|e| (e["phase"].clone(), e["number"].clone()))
+        .collect();
+    assert_eq!(
+        when,
+        [
+            (json!("night"), json!(2)),
+            (json!("day"), json!(1)),
+            (json!("night"), json!(1)),
+        ]
+    );
 }

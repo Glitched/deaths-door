@@ -155,7 +155,7 @@
 
         function fetchRole(playerName) {
             window.clearInterval(refreshNamesIntervalId);
-            fetch('/players/name/' + playerName, {
+            fetch('/players/name/' + encodeURIComponent(playerName), {
                 method: 'GET',
                 headers: {
                     'Content-Type': 'application/json',
@@ -169,11 +169,24 @@
                 })
                 .then(player=> {
                     selectRole(player.character);
+                    sayItWasSeen(playerName);
                 })
                 .catch(error => {
                     console.error('There was a problem with the fetch operation:', error.message);
                     setTimeout(() => fetchRole(playerName), 100);
                 });
+        }
+
+        // So that the storyteller knows who has looked. A lost reply is worth a
+        // few more tries, but nothing the player should notice.
+        function sayItWasSeen(name, tries = 5) {
+            fetch('/players/saw_role', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name }),
+            }).catch(() => {
+                if (tries > 1) setTimeout(() => sayItWasSeen(name, tries - 1), 1000);
+            });
         }
 
         function selectRole(selectedRole) {

@@ -1,140 +1,255 @@
-//! A night step: who to wake, and what to show them.
+//! What a player is shown, large enough to read across a table, and the covers
+//! that keep everyone from seeing the rest.
 
-use deaths_door::character::CharacterOut;
-use deaths_door::night_info::{CardContent, Honesty, NightCard, NightStepOut, PickAnswer};
-use gpui::{IntoElement, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, IntoElement, Window, div, img, prelude::*, rgb};
 
-use super::game::panel;
-use super::{GOLD, MUTED, WARNING};
+use super::circle::Layout;
+use super::icons::{Scale, Tone};
+use super::theme::{BRIGHT, HEIGHT, MAIN, MAIN_PRESSED, WHITE, WIDTH, fit, line, title, u};
+use super::turn::{self, Face, Part};
+use super::{Act, App, marks};
 
-pub(super) fn render_step(step: &NightStepOut) -> impl IntoElement + use<> {
-    let wake = (!step.wake.is_empty()).then(|| format!("Wake {}", step.wake.join(", ")));
-    panel()
-        .child(div().text_size(px(26.)).child(step.step.name.clone()))
-        .children(step.skip.clone().map(|why| format!("Skip: {why}")))
-        .children(wake)
-        .children(
-            step.missing
-                .clone()
-                .map(|missing| div().text_color(rgb(WARNING)).child(missing)),
-        )
-        .children(step.cards.iter().map(render_card))
-        .child(
-            div()
-                .text_size(px(16.))
-                .text_color(rgb(MUTED))
-                .child(step.step.description.clone()),
-        )
-}
+const DIM: u32 = 0xc9aeab;
 
-fn render_card(card: &NightCard) -> impl IntoElement + use<> {
-    let honesty = match card.honesty {
-        Honesty::MustBeTrue => None,
-        Honesty::MayBeFalse => Some("You may lie"),
-        Honesty::MustBeFalse => Some("You must lie"),
-    };
-    let honesty = honesty.map(|lie| {
-        let options = match &card.truth {
-            CardContent::Number { can_show, .. } => {
-                let options: Vec<String> = can_show.iter().map(u32::to_string).collect();
-                format!(" You can show {}.", options.join(", "))
-            }
-            _ => String::new(),
+impl App {
+    /// A card, `scale` times its full size.
+    pub(super) fn render_face(
+        &mut self,
+        face: &Face,
+        scale: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let card = div()
+            .w(u(WIDTH * scale))
+            .h(u(HEIGHT * scale))
+            .pt(u(24. * scale))
+            .pb(u(100. * scale))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center();
+        let parts = match face {
+            Face::Card(parts) => parts,
+            Face::Grimoire => return card.child(line("The Grimoire", 150. * scale, BRIGHT)),
         };
-        format!("{lie}: {}.{options}", card.reasons.join("; "))
-    });
-    let before: Vec<String> = card
-        .previously_shown
-        .iter()
-        .map(|shown| format!("Night {}: {}", shown.night, shown.shown))
-        .collect();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(div().text_color(rgb(MUTED)).child(card.title.clone()))
-        .child(
+        // A lone word can be as tall as the card, so shrink a stack to fit.
+        let height: f32 = parts.iter().map(|part| part_height(part, window)).sum();
+        let scale = scale * (820. / height).min(1.);
+        let words = |text: &str, size: f32, color: u32| {
+            line(text.to_string(), size * scale, color).line_height(u(size * 1.12 * scale))
+        };
+        card.children(parts.iter().map(|part| match part {
+            Part::Text {
+                text,
+                size,
+                bright,
+                gap,
+            } => {
+                let size = fit(text, *size, 1240., window);
+                let color = if *bright { BRIGHT } else { DIM };
+                words(text, size, color).mt(u(gap * scale))
+            }
+            Part::Characters {
+                characters,
+                icon,
+                size,
+                gap,
+            } => {
+                let width = match characters.len() {
+                    1 => 1276.,
+                    2 => 560.,
+                    many => (1276. / many as f32).min(400.),
+                };
+                // All alike, so that none stands out.
+                let sizes = characters.iter();
+                let sizes = sizes.map(|c| fit(&c.name, *size, width - 24., window));
+                let size = sizes.fold(*size, f32::min);
+                let icon = icon.min(width * 0.8);
+                let pictures = characters.iter().map(|character| {
+                    let tone = Tone::Card {
+                        evil: turn::is_evil_character(character),
+                    };
+                    let image = self.icon(&character.icon_path, tone, Scale::Card, cx);
+                    let picture = image.map(|image| {
+                        img(image)
+                            .absolute()
+                            .left(u(-icon * scale / 4.))
+                            .top(u(-icon * scale / 4.))
+                            .size(u(icon * scale * 1.5))
+                            .opacity(0.8)
+                    });
+                    div()
+                        .w(u(width * scale))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(div().relative().size(u(icon * scale)).children(picture))
+                        .child(words(&character.name, size, BRIGHT).mt(u(16. * scale)))
+                });
+                div().mt(u(gap * scale)).flex().children(pictures)
+            }
+        }))
+    }
+
+    /// A card for a player. It has no controls, and nothing but a hold in the
+    /// middle closes it.
+    pub(super) fn render_card(
+        &mut self,
+        face: &Face,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shown = match face {
+            Face::Card(_) => self.render_face(face, 1., window, cx),
+            Face::Grimoire => self.render_grimoire(window, cx),
+        };
+        let held = self.held(&Act::Card, cx);
+        if held.is_some() {
+            window.request_animation_frame();
+        }
+        div()
+            .size_full()
+            .relative()
+            .child(shown.when(held.is_some(), |card| card.opacity(0.3)))
+            .children(held.map(|at| {
+                marks::dial(at, 10., BRIGHT)
+                    .absolute()
+                    .left(u(573.))
+                    .top(u(356.))
+                    .size(u(210.))
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(u(34.))
+                    .flex()
+                    .justify_center()
+                    .child(line("Storyteller: hold the middle to close", 19., 0xa88c89)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(u(217.))
+                    .top(u(125.))
+                    .w(u(922.))
+                    .h(u(672.))
+                    .child(self.targets.over(Act::Card)),
+            )
+    }
+
+    /// Everything, for the Spy: the circle with characters and reminders.
+    fn render_grimoire(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(state) = self.game().and_then(|game| game.state.clone()) else {
+            return div();
+        };
+        let mut seats = self.seats(&state.base, cx);
+        for (seat, player) in seats.iter_mut().zip(&state.base.players) {
+            seat.act = None;
+            // The Spy sees every reminder, by its whole name.
+            let reminders: Vec<String> = player
+                .reminders
+                .iter()
+                .map(|r| turn::polish(&r.name))
+                .collect();
+            seat.note = reminders.join(", ");
+        }
+        let layout = Layout::stage(seats.len());
+        div().size_full().relative().child(
             div()
-                .text_size(px(28.))
-                .text_color(rgb(GOLD))
-                .child(describe(&card.truth)),
+                .absolute()
+                .left(u((WIDTH - super::theme::STAGE) / 2.))
+                .top(u(24.))
+                .w(u(super::theme::STAGE))
+                .h(u(888.))
+                .child(super::circle::seats(
+                    layout,
+                    seats,
+                    &self.icons,
+                    &self.targets,
+                    window,
+                )),
         )
-        .children(honesty.map(|text| div().text_color(rgb(WARNING)).child(text)))
-        .children((!before.is_empty()).then(|| format!("Shown before: {}", before.join(", "))))
+    }
+
+    /// Black between a card and the circle, which the player mustn't see.
+    pub(super) fn render_asleep(&self, wake: &[String], more: bool, window: &Window) -> Div {
+        let text = match wake {
+            _ if more => "Next card".to_string(),
+            [_, _, ..] => "Put them to sleep".to_string(),
+            _ => format!("Put {} to sleep", turn::list(wake)),
+        };
+        let fill = if self.pressed(&Act::ToSleep) {
+            MAIN_PRESSED
+        } else {
+            MAIN
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                self.button(Act::ToSleep)
+                    .w(u(460.))
+                    .h(u(140.))
+                    .bg(rgb(fill))
+                    .child(
+                        line(text.clone(), fit(&text, 38., 410., window), WHITE)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+    }
+
+    /// Nothing to see, until it is held.
+    pub(super) fn render_cover(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let held = self.held(&Act::Covered, cx);
+        if held.is_some() {
+            window.request_animation_frame();
+        }
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top(u(150.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(title("Death’s Door", 120.)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(u(528.))
+                    .top(u(390.))
+                    .size(u(300.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(marks::dial(1., 2., 0x4a1512).absolute().inset(u(7.)))
+                    .children(held.map(|at| marks::dial(at, 8., BRIGHT).absolute().inset(u(4.))))
+                    .child(line("Hold to open", 28., super::theme::TEXT))
+                    .child(self.targets.over(Act::Covered)),
+            )
+    }
 }
 
-/// The answer in words.
-pub fn describe(content: &CardContent) -> String {
-    let characters = |list: &[CharacterOut]| {
-        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
-        names.join(", ")
-    };
-    let picks = |list: &[PickAnswer]| {
-        let picks: Vec<String> = list
-            .iter()
-            .map(|pick| format!("{} ({})", pick.player, pick.because))
-            .collect();
-        picks.join(", ")
-    };
-    match content {
-        CardContent::Number { value, .. } => value.to_string(),
-        CardContent::YesNo { value } => if *value { "Yes" } else { "No" }.to_string(),
-        CardContent::OneOfPlayers {
-            character,
-            players,
-            add_players,
-        } => {
-            let who = players.join(" or ");
-            let more = match add_players {
-                0 => String::new(),
-                n => format!(", and {n} more of your choice"),
-            };
-            match character {
-                Some(character) => format!("{}: {who}{more}", character.name),
-                None => format!("{who}{more}"),
-            }
-        }
-        CardContent::NoneInPlay { category } => format!("No {category:?} in play"),
-        CardContent::PlayerCharacters { entries } => entries
-            .iter()
-            .map(|entry| format!("{} is the {}", entry.player, entry.character.name))
-            .collect::<Vec<_>>()
-            .join(", "),
-        CardContent::Characters { characters: list } => characters(list),
-        CardContent::MinionInfo { demons, minions } => {
-            format!(
-                "Demon: {}. Minions: {}",
-                demons.join(", "),
-                minions.join(", ")
-            )
-        }
-        CardContent::DemonInfo {
-            minions,
-            bluffs,
-            lunatics,
-        } => {
-            let mut text = format!(
-                "Minions: {}. Not in play: {}",
-                minions.join(", "),
-                characters(bluffs)
-            );
-            if !lunatics.is_empty() {
-                text += &format!(". Lunatic: {}", lunatics.join(", "));
-            }
-            text
-        }
-        CardContent::NewCharacter {
-            character,
-            alignment,
-        } => format!("{} ({alignment:?})", character.name),
-        CardContent::YesIfPicked { yes, maybe } => {
-            let mut text = format!("Yes for {}", picks(yes));
-            if !maybe.is_empty() {
-                text += &format!(". Maybe for {}", picks(maybe));
-            }
-            text
-        }
-        CardContent::Grimoire => "The Grimoire".to_string(),
-        CardContent::YouDecide { instruction } => instruction.clone(),
+fn part_height(part: &Part, window: &Window) -> f32 {
+    match part {
+        Part::Text {
+            text, size, gap, ..
+        } => gap + fit(text, *size, 1240., window) * 1.12,
+        Part::Characters {
+            icon, size, gap, ..
+        } => gap + icon + 16. + size * 1.12,
     }
 }

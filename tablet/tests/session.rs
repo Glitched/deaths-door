@@ -1,57 +1,14 @@
 //! Hosting, connecting, and noticing when a server comes and goes.
 
-use std::path::PathBuf;
-use std::time::Duration;
+mod common;
 
-use deaths_door_tablet::link::{Frames, Update};
+use common::{Folder, post, wait_for};
+
+use deaths_door::routes::game::GameStateResponse;
+use deaths_door_tablet::link::{Failure, Frames, Request, Update};
 use deaths_door_tablet::session::{Session, server_url};
 use deaths_door_tablet::settings::Settings;
-
-/// A folder of its own for each test, gone afterwards.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new(name: &str) -> Self {
-        let folder =
-            std::env::temp_dir().join(format!("deaths-door-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        Self(folder)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The first update `wanted` accepts, within 10 seconds.
-fn wait_for(session: &Session, wanted: impl Fn(&Update) -> bool) -> Update {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let update = session.updates.recv().await.unwrap();
-                if wanted(&update) {
-                    return update;
-                }
-            }
-        })
-        .await
-        .expect("the update never came")
-    })
-}
-
-fn post(url: &str, path: &str, body: serde_json::Value) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let reply = runtime.block_on(
-        reqwest::Client::new()
-            .post(format!("{url}{path}"))
-            .json(&body)
-            .send(),
-    );
-    assert!(reply.unwrap().status().is_success(), "{path}");
-}
+use serde_json::{Value, json};
 
 fn has_players(update: &Update, count: usize) -> bool {
     matches!(update, Update::Game(state) if state.base.players.len() == count)
@@ -68,16 +25,8 @@ fn a_hosted_game_is_shared_and_survives_a_restart() {
     // Another device connects to it, and both see a change.
     let other = Session::connect(&format!("127.0.0.1:{port}")).unwrap();
     wait_for(&other, |update| has_players(update, 0));
-    post(
-        &host.url,
-        "/characters/add",
-        serde_json::json!({ "name": "Empath" }),
-    );
-    post(
-        &host.url,
-        "/players/add",
-        serde_json::json!({ "name": "Erin" }),
-    );
+    post(&host.url, "/characters/add", json!({ "name": "Empath" }));
+    post(&host.url, "/players/add", json!({ "name": "Erin" }));
     wait_for(&host, |update| has_players(update, 1));
     wait_for(&other, |update| has_players(update, 1));
 
@@ -112,6 +61,43 @@ fn an_unreachable_server_is_reported() {
         panic!("connected to nothing");
     };
     assert_eq!(reason, "Can't reach the server");
+}
+
+/// Waits for the reply to `requests`.
+fn send(session: &Session, requests: Vec<Request>) -> Result<GameStateResponse, Failure> {
+    session.send(requests).recv_blocking().unwrap()
+}
+
+#[test]
+fn changes_are_made_in_order_and_the_rest_can_be_retried() {
+    let folder = Folder::new("send");
+    let host = Session::host(&folder.0.join("games.db"), 0).unwrap();
+    let role = |name: &str| Request::new("/characters/add", json!({ "name": name }));
+    let player = |name: &str| Request::new("/players/add", json!({ "name": name }));
+
+    let requests = vec![role("Imp"), player("Alice"), player("Alice"), role("Chef")];
+    let failure = send(&host, requests).err().unwrap();
+    let left: Vec<_> = failure.left.iter().map(|r| r.path.as_ref()).collect();
+    assert_eq!(left, ["/players/add", "/characters/add"]);
+    assert!(!failure.reason.is_empty());
+
+    // Sent twice, as when the first reply was lost. It happens once.
+    let twice = role("Monk");
+    let requests = vec![twice.clone(), player("Bob"), twice];
+    let game = send(&host, requests).ok().unwrap().base;
+    let players: Vec<_> = game.players.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(players, ["Alice", "Bob"]);
+    let history = reqwest::get(format!("{}/game/history", host.url));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let history: Value = runtime.block_on(async { history.await.unwrap().json().await.unwrap() });
+    // The game, two roles, two players.
+    assert_eq!(history["events"].as_array().unwrap().len(), 5);
+
+    drop(host);
+    let session = Session::connect("127.0.0.1:9").unwrap();
+    let failure = send(&session, vec![player("Cara")]).err().unwrap();
+    assert_eq!(failure.left.len(), 1);
+    assert_eq!(failure.reason, "There is no connection to the game.");
 }
 
 #[test]
