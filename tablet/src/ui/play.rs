@@ -535,6 +535,10 @@ impl Game {
         self.pending == 0 && since.is_none_or(|since| now.duration_since(since) >= SETTLE)
     }
 
+    pub fn busy(&self) -> bool {
+        self.pending > 0 || self.state.is_none()
+    }
+
     pub fn act(&mut self, act: Act, cx: &mut Context<App>) {
         let Some(state) = self.state.clone() else {
             return;
@@ -810,6 +814,9 @@ impl Game {
             return self.main_by_day(state, cx);
         }
         let turn = self.turn(game);
+        if turn.is_stuck() {
+            return;
+        }
         if turn.next_face(&self.current_draft(game)).is_some() {
             self.act(Act::Show, cx);
         } else {
@@ -1003,6 +1010,19 @@ impl Game {
                     return;
                 }
                 self.mark();
+                // With the Mayor spared, a tap says who dies instead. Tapping
+                // the Mayor again takes the whole attack back.
+                if turn.instead.is_some() && !draft.picks.contains(&player.id) {
+                    let on = (draft.instead != Some(player.id)).then_some(player.id);
+                    let before = game.players.iter().find(|p| draft.instead == Some(p.id));
+                    self.change_draft(|d| {
+                        d.instead = on;
+                        d.dies
+                            .retain(|(name, _)| before.is_none_or(|p| p.name != *name));
+                        d.heir = None;
+                    });
+                    return;
+                }
                 self.change_draft(|d| {
                     match d.picks.iter().position(|p| *p == player.id) {
                         Some(at) => {
@@ -1015,6 +1035,7 @@ impl Game {
                         d.picks.remove(0);
                     }
                     d.dies.clear();
+                    d.instead = None;
                     d.heir = None;
                 });
             }

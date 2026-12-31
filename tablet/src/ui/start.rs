@@ -102,6 +102,7 @@ impl App {
             .px(u(16.))
             .flex()
             .items_center()
+            .rounded(u(theme::CORNER))
             .border(px(1.))
             .border_color(rgb(OUTLINE))
             .child(line(shown, size, if typed { WHITE } else { theme::SPENT }))

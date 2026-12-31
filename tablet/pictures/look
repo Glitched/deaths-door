@@ -1,0 +1,4 @@
+#!/bin/zsh
+# After an edit: one of each kind of screen, in target/look.png.
+cd "${0:a:h}"
+./play look && ./tile look look-setup look-night look-sheet look-day

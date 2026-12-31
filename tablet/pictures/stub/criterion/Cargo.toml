@@ -1,0 +1,12 @@
+[package]
+name="criterion"
+version="0.8.2"
+edition="2021"
+[features]
+html_reports=[]
+async_tokio=[]
+async_smol=[]
+async=[]
+cargo_bench_support=[]
+plotters=[]
+rayon=[]

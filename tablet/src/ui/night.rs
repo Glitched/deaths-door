@@ -163,6 +163,7 @@ impl App {
             if step.step.choose == 0 {
                 chosen.extend(turn.marks.iter().filter_map(|m| m.on.as_deref()));
             }
+            chosen.extend(turn.instead.iter().filter_map(|i| i.on.as_deref()));
             chosen.iter().map(|n| n.to_string()).collect()
         });
 
@@ -413,13 +414,9 @@ impl App {
                     let rule = self.targets.over(Act::Rule(role.clone()));
                     // Easier to hit than its text is tall.
                     let rule = div().absolute().inset(u(-12.)).child(rule);
-                    div().flex().child(
-                        prose(turn.sub.clone(), sub, MUTED)
-                            .relative()
-                            .underline()
-                            .text_decoration_color(rgb(SPENT))
-                            .child(rule),
-                    )
+                    div()
+                        .flex()
+                        .child(prose(turn.sub.clone(), sub, MUTED).relative().child(rule))
                 }
                 None => prose(turn.sub.clone(), sub, MUTED),
             }))
@@ -482,8 +479,7 @@ impl App {
         };
 
         let chosen = turn.chosen.as_ref().map(|(_, text)| text);
-        let alone = matches!(turn.victims.as_slice(), [(only, _)] if Some(only) == chosen);
-        let victims = turn.victims.iter().map(|(name, dies)| {
+        let fate = |(name, dies): &(String, bool), alone: bool| {
             let options = [(true, "Dies"), (false, "Survives")].map(|(value, text)| {
                 let on = *dies == value;
                 self.option(Act::Dies(name.clone(), value), on)
@@ -499,11 +495,36 @@ impl App {
                 // The name is just above when it is who they chose.
                 .children((!alone).then(|| line(name.clone(), size, WHITE).flex_1()))
                 .children(options)
-        });
+        };
+        let other = turn.instead.as_ref().and_then(|i| i.on.as_ref());
+        let (others, victims): (Vec<_>, Vec<_>) =
+            (turn.victims.iter()).partition(|(name, _)| Some(name) == other);
+        let alone = matches!(victims.as_slice(), [(only, _)] if Some(only) == chosen);
+        let victims = victims.into_iter().map(|victim| fate(victim, alone));
         let side = side.children(
             (!turn.victims.is_empty())
                 .then(|| div().flex().flex_col().gap(u(10.)).children(victims)),
         );
+        let side = side.children(turn.instead.as_ref().map(|instead| {
+            let (text, color) = match &instead.on {
+                Some(name) => (name.clone(), WHITE),
+                None => ("Tap a player in the circle".into(), GOLD),
+            };
+            let size = fit(&text, 32., SIDE, window).max(23.);
+            let others = others.into_iter().map(|other| fate(other, true).mt(u(10.)));
+            div()
+                .flex()
+                .flex_col()
+                .child(label("Dies instead", 18., MUTED))
+                .child(prose(text, size, color))
+                .children(
+                    instead
+                        .effect
+                        .clone()
+                        .map(|e| prose(e, 21., TEXT).mt(u(4.))),
+                )
+                .children(others)
+        }));
         let side = side.children((!turn.heirs.is_empty()).then(|| {
             let heirs = turn.heirs.iter().map(|name| {
                 let on = turn.heir.as_ref() == Some(name);
@@ -686,7 +707,11 @@ impl App {
             .h(u(124.))
             .flex()
             .children(back)
-            .child(self.main_button(Act::Main, text, note, ready, size))
+            .child(if turn.is_stuck() {
+                self.idle_button("Choose who dies").flex_1()
+            } else {
+                self.main_button(Act::Main, text, note, ready, size)
+            })
     }
 
     /// Characters to put on the card or in the bluffs, in place of the circle.

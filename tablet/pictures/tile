@@ -1,0 +1,16 @@
+#!/bin/zsh
+# tile NAME PICTURE...: up to six pictures from target/out in one, target/NAME.png.
+# Needs ffmpeg.
+cd "${0:a:h}/target/out" || exit 1
+name=$1; shift
+inputs=() scale="" places="" n=0
+for picture in "$@"; do
+  inputs+=(-i $picture.png)
+  scale+="[$n]scale=1000:-1,pad=iw+8:ih+8:0:0:gray[p$n];"
+  across=(0 w0) down=(0 h0 h0+h0)
+  places+="${across[n % 2 + 1]}_${down[n / 2 + 1]}|"
+  n=$((n + 1))
+done
+(( n == 1 )) && { cp $1.png ../$name.png; exit }
+for i in {0..$((n - 1))}; do scale+="[p$i]"; done
+ffmpeg -y -loglevel error $inputs -filter_complex "${scale}xstack=inputs=${n}:layout=${places%|}:fill=gray" ../$name.png

@@ -1,0 +1,37 @@
+[package]
+name = "pictures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Plays the tablet app without a window, and takes pictures of it"
+
+[dependencies]
+anyhow = "1"
+deaths-door-tablet = { path = ".." }
+deaths-door = { path = "../../backend", default-features = false }
+gpui = { path = "../../../pad3-os/upstream/0.7.12/gpui/crates/gpui", features = ["test-support"] }
+gpui_platform = { path = "../../../pad3-os/upstream/0.7.12/gpui/crates/gpui_platform", features = ["headless-renderer", "text-system", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[workspace]
+
+[patch.crates-io]
+# GPUI's test support names it, for benchmarks that are never built here.
+criterion = { path = "stub/criterion" }
+
+# What it leans on is built once, optimized. What changes stays quick to build.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.deaths-door-tablet]
+opt-level = 0
+
+[profile.dev.package.deaths-door]
+opt-level = 0

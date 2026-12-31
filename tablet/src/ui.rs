@@ -288,6 +288,11 @@ impl App {
             .or(self.error.as_deref())
     }
 
+    /// Whether the server still has something to answer.
+    pub fn busy(&self) -> bool {
+        self.game().is_some_and(|game| game.busy())
+    }
+
     /// Where something pressable is on the screen, for tests.
     pub fn find(&self, act: &Act) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.targets.find(act)
@@ -399,6 +404,7 @@ impl App {
             .flex()
             .items_center()
             .justify_center()
+            .rounded(u(theme::CORNER))
             .bg(rgb(if pressed { BUTTON_PRESSED } else { BUTTON }))
             .text_color(rgb(TEXT))
             .child(self.targets.over(act))
@@ -445,6 +451,7 @@ impl App {
             .flex_col()
             .items_center()
             .justify_center()
+            .rounded(u(theme::CORNER))
             .bg(rgb(BUTTON_OFF))
             .child(text.font_weight(FontWeight::MEDIUM).line_height(u(38.)))
     }

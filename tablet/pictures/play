@@ -1,0 +1,21 @@
+#!/bin/zsh
+# Play scenarios side by side, all of them if none are named. Pictures go in
+# target/out, and what each said in target/logs. It exits with 1 if any failed.
+cd "${0:a:h}"
+export DEATHS_DOOR_MUTE=1
+# The TV's page, if ../build has made it.
+[[ -d ../target/tablet/share/deaths-door ]] && export DEATHS_DOOR_RESOURCES=${PWD:h}/target/tablet/share/deaths-door
+mkdir -p target/logs
+cargo build --quiet || exit 1
+(( $# )) || set -- $(target/debug/pictures)
+for name in "$@"; do target/debug/pictures $name >target/logs/$name.txt 2>&1 & done
+wait
+failed=0
+for name in "$@"; do
+  [[ "$(tail -1 target/logs/$name.txt)" == "$name finished" ]] && continue
+  failed=$((failed + 1))
+  echo "== $name failed"
+  grep -v ": error None" target/logs/$name.txt | tail -20
+done
+echo "$(($# - failed)) of $# finished"
+(( failed == 0 ))

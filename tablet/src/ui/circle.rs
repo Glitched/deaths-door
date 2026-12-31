@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::{Div, FontWeight, IntoElement, RenderImage, Window, div, img, prelude::*, rgb};
 
 use super::marks::{self, Oval, Pointing};
-use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, fit_label, line, u};
+use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, line, u};
 use super::touch::Targets;
 use super::turn::{brief, polish, short};
 use super::{Act, icons::Icons};
@@ -258,6 +258,9 @@ pub fn seats(
     div().absolute().inset_0().children(lamps).children(seats)
 }
 
+/// Between two reminders in a row.
+const GAP: f32 = 8.;
+
 fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
     let (notes, note_size) = notes(&seat, layout, window);
     // Without characters in between, neighbours leave a little more room.
@@ -284,7 +287,11 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
         (false, true) => 1.,
         (false, false) => 0.85,
     };
-    let (icon, height) = (layout.icon, layout.name_height);
+    // The icon makes room for more than one row, so no seat runs into the next.
+    let row_height = (note_size * 1.15).round();
+    let more_rows = notes.len().saturating_sub(1) as f32 * row_height;
+    let icon = (layout.icon - more_rows).max(layout.icon * 0.4);
+    let height = layout.name_height;
     let picture = seat.icon.map(|image| {
         img(image)
             .absolute()
@@ -342,19 +349,27 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
             })
             .child(character)
     });
-    let notes = notes.into_iter().map(|(text, color)| {
-        let quiet = seat.quiet_note && color == MUTED;
+    let several = notes.len() > 1;
+    let notes = notes.into_iter().map(|row| {
         div()
-            .text_color(rgb(color))
-            .when(!quiet, |note| note.font_weight(FontWeight::MEDIUM))
-            .child(text)
+            .flex()
+            .gap(u(GAP))
+            .children(row.into_iter().map(|(text, color)| {
+                let quiet = seat.quiet_note && color == MUTED;
+                div()
+                    .text_color(rgb(color))
+                    .when(!quiet, |note| note.font_weight(FontWeight::MEDIUM))
+                    .child(text)
+            }))
     });
     let note = small(layout)
         // Clear of the ring, where no character comes between.
         .when(alone, |note| note.mt(u(6.)))
         .text_size(u(note_size))
+        .when(several, |note| note.line_height(u(row_height)))
         .flex()
-        .gap(u(5.))
+        .flex_col()
+        .items_center()
         .when(seat.barred, |note| note.opacity(0.5))
         .children(notes);
     div()
@@ -375,42 +390,60 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
         .child(note)
 }
 
-/// What goes under a name, each part with its colour, and the size it fits at.
-/// What doesn't fit is counted, in the colour of the first left out. A reminder
-/// too long even alone is shown without its character.
-fn notes(seat: &Seat, layout: &Layout, window: &Window) -> (Vec<(String, u32)>, f32) {
+/// Words of a colour each.
+type Row = Vec<(String, u32)>;
+type Naming = fn(&str) -> String;
+
+/// What goes under a name, in rows, and its size. All of it is always there:
+/// it takes more rows, then loses the names of characters, then gets smaller.
+fn notes(seat: &Seat, layout: &Layout, window: &Window) -> (Vec<Row>, f32) {
     let color = match (seat.nominated, seat.quiet_note) {
         (true, _) => theme::WARNING,
         (_, true) => MUTED,
         _ => WHITE,
     };
-    let count = usize::from(!seat.note.is_empty()) + seat.effects.len();
     let room = layout.touch[0] + 16.;
-    let laid_out = |shown: usize, named: fn(&str) -> String| {
+    let rows = |named: Naming, size: f32| {
         let note = (!seat.note.is_empty()).then(|| (seat.note.clone(), color));
         let effects = seat.effects.iter();
         let effects = effects.map(|name| (named(name), theme::effect(name)));
-        let mut parts: Vec<(String, u32)> = note.into_iter().chain(effects).collect();
-        if let Some((_, color)) = parts.get(shown) {
-            let more = (format!("+{}", count - shown), *color);
-            parts.truncate(shown);
-            parts.push(more);
+        let (mut rows, mut left): (Vec<Row>, f32) = (Vec::new(), 0.);
+        for part in note.into_iter().chain(effects) {
+            let width = theme::label_width(&part.0, size, window);
+            match rows.last_mut() {
+                Some(row) if left >= GAP + width => {
+                    row.push(part);
+                    left -= GAP + width;
+                }
+                _ => {
+                    rows.push(vec![part]);
+                    left = room - width;
+                }
+            }
+            if left < 0. {
+                return None;
+            }
         }
-        for (text, _) in parts.iter_mut().take(shown.saturating_sub(1)) {
-            text.push(',');
-        }
-        let texts: Vec<&str> = parts.iter().map(|(text, _)| text.as_str()).collect();
-        let size = fit_label(&texts.join(" "), layout.small, room, window);
-        (parts, size)
+        Some(rows)
     };
-    if seat.whole || count == 0 {
-        return laid_out(count, polish);
-    }
-    (1..=count)
-        .rev()
-        .map(|shown| laid_out(shown, brief))
-        .find(|(_, size)| *size >= layout.small * 0.8)
-        .unwrap_or_else(|| laid_out(1, short))
+    let full: Naming = if seat.whole { polish } else { brief };
+    // What to call them, in how many rows at most, and how large.
+    let ways: [(Naming, usize, f32); 8] = [
+        (full, 1, 1.),
+        (full, 1, 0.88),
+        (full, 2, 1.),
+        (full, 2, 0.88),
+        (short, 2, 1.),
+        (short, 3, 0.94),
+        (short, 3, 0.8),
+        (short, usize::MAX, 0.65),
+    ];
+    let mut found = ways.into_iter().filter_map(|(named, most, part)| {
+        let size = layout.small * part;
+        let rows = rows(named, size).filter(|rows| rows.len() <= most)?;
+        Some((rows, size))
+    });
+    found.next().unwrap_or_default()
 }
 
 /// A name and its size. One too long to read when it is made to fit is cut.

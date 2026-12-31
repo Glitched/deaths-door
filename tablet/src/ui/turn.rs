@@ -18,6 +18,8 @@ pub struct Draft {
     pub picks: Vec<PlayerId>,
     /// Whether an attack kills them, where the storyteller has decided.
     pub dies: Vec<(String, bool)>,
+    /// Who the storyteller has die in place of the Mayor.
+    pub instead: Option<PlayerId>,
     /// Who carried out the attack. The Imp may be someone else afterwards.
     pub by: Option<String>,
     /// Who becomes the Imp after they chose themselves.
@@ -124,6 +126,15 @@ pub enum Part {
     },
 }
 
+/// The Mayor lives, so the attack falls on someone else. Tapping someone who is
+/// dead or can't die is how nobody does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instead {
+    pub on: Option<String>,
+    /// What stops the attack on them, if anything.
+    pub effect: Option<String>,
+}
+
 /// What a player is shown.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Face {
@@ -153,8 +164,10 @@ pub struct Turn {
     pub barred: Vec<String>,
     /// What the choice does.
     pub effect: Option<String>,
-    /// Who is attacked, and whether they die.
+    /// Who is attacked, and whether they die. Whoever does in place of the Mayor
+    /// comes last.
     pub victims: Vec<(String, bool)>,
+    pub instead: Option<Instead>,
     /// Who could become the Imp, and who will.
     pub heirs: Vec<String>,
     pub heir: Option<String>,
@@ -724,6 +737,11 @@ impl Turn {
         }
     }
 
+    /// Whether moving on now would leave out what the choice itself calls for.
+    pub fn is_stuck(&self) -> bool {
+        self.instead.as_ref().is_some_and(|i| i.on.is_none())
+    }
+
     /// The Imp who chose themselves passed it on.
     pub fn new_imp(game: &GameStateBase, old: &str, new: &str) -> Self {
         let imp = character(game, "Imp");
@@ -752,7 +770,7 @@ impl Turn {
             title: "Dawn".into(),
             sub: "Ready to wake the town".into(),
             warning: (!unfinished.is_empty())
-                .then(|| format!("{} has not chosen anyone.", list(unfinished))),
+                .then(|| format!("Still to decide: {}.", list(unfinished))),
             ask: if unfinished.is_empty() {
                 "Wait a few seconds, then begin the day.".into()
             } else {
@@ -788,6 +806,31 @@ impl Turn {
                 let dies = decided.map_or(likely, |(_, dies)| *dies);
                 self.victims.push((target.name.clone(), dies));
             }
+        }
+        let spared = targets().any(|target| {
+            // Drunk or poisoned, they just die, or don't if the storyteller says so.
+            let able = target.is_alive && target.impairments.is_empty();
+            able && target.true_character == "Mayor"
+                && attack(game, step, attacker, target).0
+                && self.victims.contains(&(target.name.clone(), false))
+        });
+        if spared {
+            let mut players = game.players.iter();
+            let other = players.find(|p| draft.instead == Some(p.id));
+            let fate = other.map(|other| attack(game, step, attacker, other));
+            if let (Some(other), Some((likely, _))) = (other, &fate)
+                && other.is_alive
+            {
+                let mut decided = draft.dies.iter();
+                let decided = decided.find(|(name, _)| *name == other.name);
+                let dies = decided.map_or(*likely, |(_, dies)| *dies);
+                self.victims.push((other.name.clone(), dies));
+            }
+            self.waiting |= other.is_none();
+            self.instead = Some(Instead {
+                on: other.map(|other| other.name.clone()),
+                effect: fate.map(|(_, why)| why).filter(|why| !why.is_empty()),
+            });
         }
         notes.retain(|note| !note.is_empty());
         self.effect = Some(notes.join(" ")).filter(|e| !e.is_empty());

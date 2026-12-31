@@ -111,6 +111,58 @@ fn protection_depends_on_who_attacks() {
 }
 
 #[test]
+fn someone_else_dies_when_the_mayor_is_spared() {
+    let players = [
+        ("Ivy", "Imp"),
+        ("May", "Mayor"),
+        ("Sam", "Soldier"),
+        ("Pam", "Poisoner"),
+        ("Cho", "Chef"),
+        ("Mo", "Monk"),
+    ];
+    let table = Table::new("mayor", "trouble_brewing", &players, false);
+    let kill = json!({ "name": "Mo", "is_alive": false });
+    table.post("/players/set_alive", kill);
+    let game = table.game();
+    let id = |name: &str| game.players.iter().find(|p| p.name == name).unwrap().id;
+    let imp = |game: &GameStateBase, draft: &Draft| Turn::new(game, step(game, "Imp"), draft);
+
+    let mut draft = choosing(&game, &["May"]);
+    let turn = imp(&game, &draft);
+    assert_eq!(turn.victims, [("May".to_string(), true)]);
+    assert!(turn.instead.is_none() && !turn.waiting);
+
+    draft.dies = vec![("May".into(), false)];
+    let turn = imp(&game, &draft);
+    assert!(turn.is_stuck() && turn.waiting, "someone has to be chosen");
+
+    let spared = ("May".to_string(), false);
+    draft.instead = Some(id("Cho"));
+    let turn = imp(&game, &draft);
+    assert_eq!(turn.victims, [spared.clone(), ("Cho".to_string(), true)]);
+    assert!(!turn.is_stuck() && !turn.waiting);
+
+    // It is still the Imp's attack, so it can come to nothing.
+    draft.instead = Some(id("Sam"));
+    let turn = imp(&game, &draft);
+    assert_eq!(turn.victims, [spared.clone(), ("Sam".to_string(), false)]);
+    assert!(turn.instead.unwrap().effect.unwrap().contains("Soldier"));
+    draft.instead = Some(id("Mo"));
+    let turn = imp(&game, &draft);
+    assert_eq!(turn.victims, [spared], "the dead can't die again");
+    assert!(!turn.is_stuck() && !turn.waiting);
+
+    // Neither a protected Mayor nor a poisoned one passes it on.
+    draft.instead = None;
+    table.mark("May", "Safe", "Mo");
+    assert!(imp(&table.game(), &draft).instead.is_none());
+    let body = json!({ "name": "May", "status_effect": "Safe", "source": "Mo" });
+    table.post("/players/remove_status_effect", body);
+    table.mark("May", "Poisoned", "Pam");
+    assert!(imp(&table.game(), &draft).instead.is_none());
+}
+
+#[test]
 fn bad_moon_rising_has_its_own_protection() {
     let players = [
         ("Ola", "Pukka"),

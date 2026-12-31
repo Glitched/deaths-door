@@ -19,6 +19,9 @@ pub const STAGE: f32 = 900.;
 /// The width of the text on the right.
 pub const SIDE: f32 = 404.;
 
+/// How round the corners of buttons and fields are.
+pub const CORNER: f32 = 7.;
+
 pub const GROUND: u32 = 0x000000;
 pub const TEXT: u32 = 0xe9d2cf;
 pub const BRIGHT: u32 = 0xf6e6e4;
@@ -41,23 +44,48 @@ pub const MAIN: u32 = 0xa00d0a;
 pub const MAIN_PRESSED: u32 = 0xc81712;
 pub const OUTLINE: u32 = 0x96504a;
 
-const POISON: u32 = 0x7ddc55;
-const WINE: u32 = 0xb990ff;
-const SHIELD: u32 = 0x55dfc9;
-const SPELL: u32 = 0xff86cc;
-const GONE: u32 = 0xb4b8bc;
-const KNOWN: u32 = 0x7fb8ff;
+// Colours for reminders, told apart at a glance on black. None is red or gold,
+// which mean evil and chosen, or grey, which is lost among the labels.
+const LIME: u32 = 0xd0ea4f;
+const GREEN: u32 = 0x62d63f;
+const MINT: u32 = 0xa4f5bd;
+const TEAL: u32 = 0x25d3b0;
+const CYAN: u32 = 0x27c4f2;
+const ICE: u32 = 0xa6e1ff;
+const BLUE: u32 = 0x5a9cff;
+const INDIGO: u32 = 0x7f74ff;
+const PURPLE: u32 = 0xb679ff;
+const LILAC: u32 = 0xe2b3ff;
+const MAGENTA: u32 = 0xf04ff0;
+const PINK: u32 = 0xff8cc6;
 
-/// A reminder's colour, by what it does to the player. Never red or gold,
-/// which mean evil and chosen.
+/// A reminder's colour, which hints at what it does. Only those that mean the
+/// same share one on a script, and those of one character, so that whoever the
+/// Investigator could be told about is found by looking for a single colour.
 pub fn effect(reminder: &str) -> u32 {
     match reminder {
-        "Poisoned" => POISON,
-        _ if reminder.contains("Drunk") => WINE,
-        "Safe" | "Cannot die" | "Survives Execution" | "Alive" | "Sober & Healthy" => SHIELD,
-        "Cursed" | "Mad" => SPELL,
-        "No Ability" | "Once" | "Dead" | "Died Today" => GONE,
-        _ => KNOWN,
+        "Poisoned" => GREEN,
+        _ if reminder.contains("Drunk") => PURPLE,
+        "Safe" | "Has Ability" | "Ability Twice" | "Sober & Healthy" => TEAL,
+        // Frozen: there is nothing more they can do.
+        "No Ability" | "Once" | "Dead" => ICE,
+        // As pale as a ghost.
+        "Died Today" | "Haircuts Tonight" => MINT,
+        _ if reminder.starts_with("Is the ") => MAGENTA,
+        _ if reminder.starts_with("Washerwoman's ") => BLUE,
+        _ if reminder.starts_with("Librarian's ") => CYAN,
+        _ if reminder.starts_with("Investigator's ") => PURPLE,
+        "Fortune Teller's Red Herring" | "Mad" | "3 Attacks" => PINK,
+        // What counts when the town votes.
+        "Butler's Master" | "Survives Execution" => LIME,
+        "Minion Nominated" | "Minion Not Nominated" => CYAN,
+        _ if reminder.contains("Vote") || reminder.contains("Nominate") => LIME,
+        "Cannot die" => CYAN,
+        "Alive" => INDIGO,
+        "Cursed" | "Chosen" | "Ravenkeeper's Target" => LILAC,
+        // Counted up for whoever asks at night.
+        "Abnormal" | "Correct" => INDIGO,
+        _ => BLUE,
     }
 }
 
@@ -231,6 +259,11 @@ pub fn width(text: &str, size: f32, window: &Window) -> f32 {
     measure(text, size, BOOK, window)
 }
 
+/// The same for a `label`.
+pub fn label_width(text: &str, size: f32, window: &Window) -> f32 {
+    measure(text, size, LABEL, window)
+}
+
 fn measure(text: &str, size: f32, face: &'static str, window: &Window) -> f32 {
     let mut font = gpui::font(face);
     font.features = figures();
@@ -339,27 +372,46 @@ pub fn headline(text: impl Into<SharedString>, size: f32) -> Div {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reminders_are_coloured_by_what_they_do() {
-        assert_eq!(effect("Poisoned"), POISON);
-        for drunk in ["Drunk", "Drunk 2", "Everyone Is Drunk Until Dusk"] {
-            assert_eq!(effect(drunk), WINE);
+    /// Reminders that mean the same, whoever they are from.
+    fn meaning(reminder: &str) -> &str {
+        match reminder {
+            "No Ability" | "Once" | "Dead" => "No Ability",
+            "Abnormal" | "Correct" => "Counted",
+            _ if reminder.contains("Drunk") => "Drunk",
+            _ if reminder.starts_with("Is the ") => "Is the",
+            _ => reminder,
         }
-        assert_eq!(effect("Safe"), SHIELD);
-        assert_eq!(effect("Washerwoman's Townsfolk"), KNOWN);
     }
 
     #[test]
-    fn every_reminder_named_here_exists() {
+    fn only_a_characters_own_reminders_look_the_same() {
         use deaths_door::script_name::ScriptName;
-        let scripts = ScriptName::ALL.map(super::super::plan::cast);
-        let theirs = scripts.iter().flat_map(|cast| cast.iter());
-        let names: Vec<&String> = theirs.flat_map(|c| &c.status_effects).collect();
-        for name in ["Cannot die", "Survives Execution", "Alive", "Cursed", "Mad"] {
-            assert!(names.iter().any(|n| *n == name), "{name}");
+        for script in ScriptName::ALL {
+            let cast = super::super::plan::cast(script);
+            let all = cast
+                .iter()
+                .flat_map(|c| c.status_effects.iter().map(|name| (&c.name, name)));
+            let all: Vec<_> = all.collect();
+            assert!(!all.is_empty());
+            for (owner, a) in &all {
+                for (other, b) in &all {
+                    let related = owner == other || meaning(a) == meaning(b);
+                    assert!(related || effect(a) != effect(b), "{a} and {b}");
+                }
+            }
         }
-        for name in ["No Ability", "Once", "Died Today", "Safe", "Poisoned"] {
-            assert!(names.iter().any(|n| *n == name), "{name}");
+    }
+
+    #[test]
+    fn right_and_wrong_look_the_same() {
+        for (right, wrong) in [
+            ("Washerwoman's Townsfolk", "Washerwoman's Wrong"),
+            ("Librarian's Outsider", "Librarian's Wrong"),
+            ("Investigator's Minion", "Investigator's Wrong"),
+            ("Demon Voted", "Demon Not Voted"),
+            ("Minion Nominated", "Minion Not Nominated"),
+        ] {
+            assert_eq!(effect(right), effect(wrong), "{right}");
         }
     }
 }

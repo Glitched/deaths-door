@@ -125,6 +125,7 @@ impl App {
             .flex()
             .flex_none()
             .items_center()
+            .rounded(u(theme::CORNER))
             .border(px(1.))
             .border_color(rgb(if field.open { GOLD } else { OUTLINE }))
             .children(before)
