@@ -22,11 +22,12 @@ use uuid::Uuid;
 
 use super::compose::Compose;
 use super::marks::Pointing;
-use super::rewind::{Before, Rewind};
+use super::plan::{Plan, Table};
+use super::rewind::{Before, How, Rewind};
 use super::setup::Setup;
-use super::sheet::Leaf;
+use super::sheet::{Leaf, Rename};
 use super::story::Story;
-use super::today::{Page, Today, View};
+use super::today::{Page, Today, View, known_alive};
 use super::turn::{self, Change, Draft, Edit, Face, Picks, Tell, Turn, picked};
 use super::{Act, App, SETTLE, sheet};
 use crate::link::{Request, Update};
@@ -144,7 +145,8 @@ enum Then {
     Told,
     /// The new game's characters were dealt.
     Dealt,
-    Restore(Box<Checkpoint>),
+    /// An undo reached this.
+    Restore(Box<Checkpoint>, Box<Before>),
     /// The game went back to this version.
     WentBack(i64, Box<Before>),
     PutBack(Box<Before>),
@@ -190,6 +192,14 @@ pub struct Game {
     /// A game and the copy of it that was gone back in.
     versions: Option<[Uuid; 2]>,
     past: Vec<Checkpoint>,
+    /// What was undone since the last change, latest last.
+    undone: Vec<Before>,
+    /// The plan this game was dealt from, to go back to the seats.
+    begun: Option<Plan>,
+    /// Who was made dead on their sheet, and the version before that.
+    killed: Option<(PlayerId, i64)>,
+    /// The name being typed on a sheet.
+    pub rename: Rename,
     /// This press can be taken back.
     marked: bool,
     /// Changes on their way.
@@ -282,6 +292,10 @@ impl Game {
             rewind: None,
             versions: None,
             past: Vec::new(),
+            undone: Vec::new(),
+            begun: None,
+            killed: None,
+            rename: Rename::default(),
             marked: false,
             pending: 0,
             aside: 0,
@@ -327,6 +341,7 @@ impl Game {
             let foreign = self.pending == 0 && was.version != is.version;
             if was.game_id != is.game_id || foreign {
                 self.past.clear();
+                self.undone.clear();
             }
             if foreign && let Some(rewind) = &mut self.rewind {
                 rewind.undone.clear();
@@ -385,6 +400,7 @@ impl Game {
         if let Some(here) = self.checkpoint() {
             self.marked = true;
             self.past.push(here);
+            self.undone.clear();
         }
     }
 
@@ -503,7 +519,10 @@ impl Game {
                 }
             }
             Then::Dealt => self.was_dealt(),
-            Then::Restore(checkpoint) => self.restore(*checkpoint),
+            Then::Restore(checkpoint, before) => {
+                self.restore(*checkpoint);
+                self.undone.push(*before);
+            }
             Then::WentBack(version, before) => self.went_back(version, *before),
             Then::PutBack(before) => self.was_put_back(*before),
         }
@@ -700,6 +719,7 @@ impl Game {
                 }
             }
             Act::Undo => self.undo(&state, cx),
+            Act::Redo => self.redo(&state, cx),
             Act::Main if self.settled(now) => self.main(&state, cx),
             Act::Back => self.back(game, cx),
             Act::Go(step) => {
@@ -723,12 +743,29 @@ impl Game {
             Act::Sheet(player) => {
                 self.over = Over::Sheet(player);
                 self.leaf = Leaf::Nothing;
+                self.rename = Rename::default();
                 self.follow_story(cx);
             }
             Act::Leaf(leaf) => {
                 let open = self.leaf == leaf;
                 self.leaf = if open { Leaf::Nothing } else { leaf };
+                self.rename = Rename::default();
+                if let (Leaf::Seat, Over::Sheet(id)) = (&self.leaf, &self.over)
+                    && let Some(player) = game.players.iter().find(|p| p.id == *id)
+                {
+                    self.rename.field.set(&player.name);
+                }
             }
+            Act::Name => self.rename.field.open = true,
+            Act::Rename => self.rename_player(game, cx),
+            Act::Along(by) => self.move_along(game, by, cx),
+            Act::RemovePlayer => self.on_sheet(
+                game,
+                "Removing them",
+                "/players/remove",
+                |p| Some(json!({ "name": p.name })),
+                cx,
+            ),
             Act::Become(name) => self.become_character(game, name, cx),
             Act::Characters if self.settled(now) || self.over == Over::Nothing => {
                 self.over = Over::Characters(None);
@@ -788,13 +825,7 @@ impl Game {
                     self.finish(game, cx);
                 }
             }
-            Act::Alive(alive) => self.on_sheet(
-                game,
-                "Changing that",
-                "/players/set_alive",
-                |p| (p.is_alive != alive).then(|| json!({ "name": p.name, "is_alive": alive })),
-                cx,
-            ),
+            Act::Alive(alive) => self.make_alive(&state, alive, cx),
             Act::Evil(evil) => {
                 let side = if evil { "evil" } else { "good" };
                 self.on_sheet(
@@ -879,6 +910,74 @@ impl Game {
         }
     }
 
+    /// From a sheet, where a press on what is so already does nothing.
+    fn make_alive(&mut self, state: &GameStateResponse, alive: bool, cx: &mut Context<App>) {
+        let game = &state.base;
+        let Over::Sheet(id) = self.over else { return };
+        let Some(player) = game.players.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let day = game.phase == Phase::Day;
+        if alive {
+            // The town doesn't know yet, and to them it changes nothing.
+            if player.is_alive || (day && known_alive(game, player)) {
+                return;
+            }
+            // Pressed by mistake: undoing it also brings back the reminders
+            // that ended with them.
+            if self.killed == Some((id, game.version - 1)) && self.pending == 0 {
+                self.killed = None;
+                return self.undo(state, cx);
+            }
+        } else if day && !player.is_alive && known_alive(game, player) {
+            let death = json!({ "player_name": player.name });
+            return self.post("Announcing that", "/game/day/announce_death", death, cx);
+        } else if !player.is_alive && !player.secretly_alive {
+            return;
+        }
+        self.killed = (!alive).then_some((id, game.version));
+        // The Zombuul only seems to die, until they are pressed dead again.
+        let shown = !alive && turn::seems_to_die(player);
+        let body = json!({ "name": player.name, "is_alive": alive, "secretly_alive": shown });
+        self.post("Changing that", "/players/set_alive", body, cx);
+    }
+
+    fn rename_player(&mut self, game: &GameStateBase, cx: &mut Context<App>) {
+        let Over::Sheet(id) = self.over else { return };
+        let Some(seat) = game.players.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let names = game.players.iter().map(|p| p.name.clone()).collect();
+        match Table::of(names).name(&self.rename.field.text, Some(seat)) {
+            Ok(name) => {
+                self.rename.field.open = false;
+                self.rename.field.set(&name);
+                let was = &game.players[seat].name;
+                if name != *was {
+                    let body = json!({ "name": was, "new_name": name });
+                    self.post("The new name", "/players/rename", body, cx);
+                }
+            }
+            Err(problem) => self.rename.problem = Some(problem),
+        }
+    }
+
+    /// Trade seats with the player before or after them.
+    fn move_along(&mut self, game: &GameStateBase, by: isize, cx: &mut Context<App>) {
+        let Over::Sheet(id) = self.over else { return };
+        let Some(seat) = game.players.iter().position(|p| p.id == id) else {
+            return;
+        };
+        if self.pending > 0 {
+            return;
+        }
+        let mut names: Vec<&str> = game.players.iter().map(|p| p.name.as_str()).collect();
+        let to = (seat as isize + by).rem_euclid(names.len() as isize) as usize;
+        names.swap(seat, to);
+        let body = json!({ "names": names });
+        self.post("The new seat", "/players/reorder", body, cx);
+    }
+
     /// Change who a player is. One who doesn't know it, like the Drunk, also
     /// needs a character to believe in.
     fn become_character(&mut self, game: &GameStateBase, name: String, cx: &mut Context<App>) {
@@ -928,8 +1027,9 @@ impl Game {
         if matches!(self.over, Over::Edit(_)) {
             self.over = Over::Nothing;
         }
-        match self.past.pop() {
-            Some(before) => {
+        let undone = self.before(How::Undo);
+        match self.past.pop().zip(undone) {
+            Some((before, undone)) => {
                 let mut requests = Vec::new();
                 if before.version < game.version {
                     let to = json!({ "to_version": before.version });
@@ -942,17 +1042,47 @@ impl Game {
                 requests.extend(before.recount(open));
                 if requests.is_empty() {
                     self.restore(before);
+                    self.undone.push(undone);
                 } else if same && before.version == game.version {
                     // Only a hand, which needn't wait for the server.
                     self.restore(before);
+                    self.undone.push(undone);
                     self.send("Undo", requests, Then::Aside, cx);
                 } else {
-                    self.send("Undo", requests, Then::Restore(Box::new(before)), cx);
+                    let then = Then::Restore(Box::new(before), Box::new(undone));
+                    self.send("Undo", requests, then, cx);
                 }
             }
             None => self.undo_last(cx),
         }
         self.follow_story(cx);
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty() && self.pending == 0
+    }
+
+    /// Put back what was just undone.
+    fn redo(&mut self, state: &GameStateResponse, cx: &mut Context<App>) {
+        let Some(before) = self.undone.last().filter(|_| self.pending == 0).cloned() else {
+            return;
+        };
+        if matches!(self.over, Over::Edit(_)) {
+            self.over = Over::Nothing;
+        }
+        let gone = before.here.version > state.base.version;
+        let open = state.vote_in_progress.as_ref().filter(|_| !gone);
+        let mut requests = Vec::new();
+        if gone {
+            requests.push(Request::new("/game/redo", json!({})));
+        }
+        requests.extend(before.here.recount(open));
+        if requests.is_empty() {
+            self.was_put_back(before);
+        } else {
+            let then = Then::PutBack(Box::new(before));
+            self.send("Putting it back", requests, then, cx);
+        }
     }
 
     fn main(&mut self, state: &GameStateResponse, cx: &mut Context<App>) {
@@ -1117,6 +1247,7 @@ impl Game {
             .as_ref()
             .map(|s| s.base.current_night_step.as_str());
         if here != Some(step) {
+            self.undone.clear();
             let request = Request::new("/game/night/phase/step", json!({ "step": step }));
             self.send("Going there", vec![request], Then::Nothing, cx);
         }
@@ -1132,6 +1263,7 @@ impl Game {
         match (&self.place, at) {
             (Place::Dawn, _) | (Place::Tell(..), _) => self.place = Place::Step,
             (Place::Step, Some(at)) if at > 0 => self.go(names[at - 1], cx),
+            (Place::Step, _) if self.can_unbegin(game) => self.unbegin(cx),
             _ => {}
         }
     }
@@ -1142,11 +1274,19 @@ impl Game {
         if game.winner.is_some() || game.phase == Phase::Day {
             return self.tap_by_day(state, player, cx);
         }
+        // Where nobody is to be chosen, a name is only there to look at.
         let Some(step) = self.step(game).filter(|_| self.place == Place::Step) else {
-            return;
+            return self.act(Act::Sheet(player.id), cx);
         };
         let draft = self.draft(step);
         let turn = Turn::new(game, step, &draft);
+        if Picks::of(game, step).count() == 0 && turn.marks.is_empty() {
+            // At dusk not everyone's eyes are closed.
+            if step.step.name != "Dusk" {
+                self.act(Act::Sheet(player.id), cx);
+            }
+            return;
+        }
         if !turn.takes(&player.name) || draft.done {
             return;
         }

@@ -14,8 +14,9 @@ use gpui::{Context, Div, FontWeight, StatefulInteractiveElement, Window, div, pr
 use super::characters::Cell;
 use super::circle::{self, Layout};
 use super::compose::Compose;
+use super::field::Field;
 use super::night::sets_up;
-use super::play::Shot;
+use super::play::{Over, Shot};
 use super::theme::{
     self, BRIGHT, EVIL, GOLD, MUTED, TEXT, WARNING, WHITE, fit, fit_label, headline, in_rows,
     label, line, prose, u,
@@ -46,9 +47,24 @@ pub enum Leaf {
     Believes(String),
     /// Every reminder on the script.
     Reminders,
+    /// What they are called and where they sit.
+    Seat,
+}
+
+/// A new name for a player, while it is typed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rename {
+    pub field: Field,
+    pub problem: Option<String>,
 }
 
 impl App {
+    /// A player's name is being changed on their sheet.
+    pub(super) fn renames(&self) -> bool {
+        let game = self.game().filter(|_| !self.leaving);
+        game.is_some_and(|game| game.leaf == Leaf::Seat && matches!(game.over, Over::Sheet(_)))
+    }
+
     /// `shot` when they say they are the Slayer.
     pub(super) fn render_sheet(
         &mut self,
@@ -128,7 +144,7 @@ impl App {
             (Some(shot), _) => self.shot_buttons(game, shot, window, cx),
             (_, Some(leaf)) => {
                 let text = match leaf {
-                    Leaf::Reminders => format!("Back to {}", player.name),
+                    Leaf::Reminders | Leaf::Seat => format!("Back to {}", player.name),
                     _ => format!("Keep {} as they are", player.name),
                 };
                 let size = fit(&text, 30., 420., window);
@@ -234,19 +250,31 @@ impl App {
         let change = open && player.character.category != CharacterType::Traveler;
         let change = change.then(|| {
             let change = self.small_button(Act::Leaf(Leaf::Change), "Change character");
-            change.absolute().right_0().top(u(24.))
+            change.absolute().right_0().top(u(68.))
         });
-        let room = if change.is_some() { 470. } else { 640. };
-        let name = headline(player.name.clone(), fit(&player.name, 92., room, window));
+        let seat = self.small_button(Act::Leaf(Leaf::Seat), "Name or seat");
+        let seat = seat.absolute().right_0().top(u(8.));
+        let name = headline(player.name.clone(), fit(&player.name, 92., 470., window));
         // The role has a line of its own, so nothing moves when it shows.
         let title = div().relative().flex_none().h(u(128.));
-        let title = title.child(name).children(role).children(change);
+        let title = title
+            .child(name)
+            .children(role)
+            .child(seat)
+            .children(change);
         let about = div()
             .flex()
             .gap(u(20.))
             .child(life)
             .children(sides)
             .children(vote);
+        let seems = (open && player.secretly_alive && !player.is_alive).then(|| {
+            prose(
+                "They only seem dead. Press Dead again if they really die.",
+                24.,
+                WARNING,
+            )
+        });
         let actions = (!night).then(|| {
             let shown = self.peeking();
             let (peek, note) = if shown {
@@ -275,10 +303,11 @@ impl App {
         let secret = open.then(|| self.render_reminders(game, player));
         let told = open.then(|| self.render_told(player));
         if night {
-            right.child(title).children(ability).child(about)
+            let right = right.child(title).children(ability).child(about);
+            right.children(seems)
         } else {
             let right = right.child(title).child(about).children(actions);
-            right.children(ability)
+            right.children(ability).children(seems)
         }
         .children(secret)
         .children(told)
@@ -494,6 +523,7 @@ impl App {
                 let right = right.child(say("All reminders".into()));
                 return right.child(self.render_all_reminders(game, player, window));
             }
+            Leaf::Seat => return right.child(self.render_place(game, player, window, cx)),
             Leaf::Believes(role) => {
                 let kind = match role.as_str() {
                     "Lunatic" => CharacterType::Demon,
@@ -544,6 +574,60 @@ impl App {
         let grid = div().flex().flex_col().gap(u(8.));
         let grid = grid.children(in_rows(6, cells));
         right.child(say(ask)).child(grid)
+    }
+
+    /// What they are called, whom they sit between, and the way out.
+    fn render_place(
+        &self,
+        game: &GameStateBase,
+        player: &PlayerOut,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let rename = &self.game().expect("it is being shown").rename;
+        let names: Vec<&str> = game.players.iter().map(|p| p.name.as_str()).collect();
+        let count = names.len();
+        let seat = names.iter().position(|n| *n == player.name).unwrap_or(0);
+        let (before, after) = (names[(seat + count - 1) % count], names[(seat + 1) % count]);
+        let enter = self.button(Act::Rename).w(u(120.)).h(u(72.));
+        let (say, color) = match &rename.problem {
+            Some(problem) => (problem.clone(), WARNING),
+            None => ("Name".into(), MUTED),
+        };
+        let field = self.render_field(&rename.field, Act::Name, "Name".into(), 508., window, cx);
+        let name = div().child(label(say, 18., color).mb(u(6.))).child(
+            div()
+                .flex()
+                .gap(u(12.))
+                .child(field)
+                .child(enter.child(line("Save", 23., WHITE))),
+        );
+        let along = |by: isize, past: &str| {
+            let text = format!("Move past {past}");
+            let size = fit(&text, 23., 290., window);
+            let button = self.button(Act::Along(by)).w(u(314.)).h(u(76.));
+            button.child(line(text, size, WHITE))
+        };
+        let seats = div()
+            .child(label("Seat", 18., MUTED))
+            .child(prose(format!("Between {before} and {after}"), 26., BRIGHT))
+            .child(
+                div()
+                    .mt(u(12.))
+                    .flex()
+                    .gap(u(12.))
+                    .child(along(-1, before))
+                    .child(along(1, after)),
+            );
+        let remove = self.button(Act::RemovePlayer).h(u(60.)).px(u(20.));
+        let remove = remove.child(line("Remove from the game", 21., TEXT));
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(34.))
+            .child(name)
+            .child(seats)
+            .child(div().flex().child(remove))
     }
 
     fn render_all_reminders(

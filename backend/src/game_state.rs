@@ -1103,19 +1103,32 @@ impl GameState {
             .and_then(|p| self.effect_rule(p, effect).expires)
     }
 
+    /// The players whose character introduces a reminder.
+    fn possible_sources(&self, effect: &str) -> Vec<&PlayerState> {
+        let Some(script) = self.get_script() else {
+            return Vec::new();
+        };
+        let introduces = |p: &&PlayerState| {
+            script
+                .get_any(&p.character_name)
+                .is_some_and(|c| c.status_effects.iter().any(|e| e == effect))
+        };
+        self.players.iter().filter(introduces).collect()
+    }
+
+    /// When a reminder runs out that any of several players may have caused, if
+    /// it is the same for all of them.
+    pub fn agreed_expiry(&self, effect: &str) -> Option<Expiry> {
+        let sources = self.possible_sources(effect).into_iter();
+        let mut expiries = sources.map(|p| self.effect_rule(p, effect).expires);
+        let first = expiries.next()??;
+        expiries.all(|other| other == Some(first)).then_some(first)
+    }
+
     /// Work out which player's ability a reminder comes from: the one player
     /// whose character introduces it. Ambiguous reminders have no source.
     pub fn infer_effect_source(&self, target: &str, effect: &str) -> Option<String> {
-        let script = self.get_script()?;
-        let candidates: Vec<&PlayerState> = self
-            .players
-            .iter()
-            .filter(|p| {
-                script
-                    .get_any(&p.character_name)
-                    .is_some_and(|c| c.status_effects.iter().any(|e| e == effect))
-            })
-            .collect();
+        let candidates = self.possible_sources(effect);
         // "No Ability" marks the holder's own spent ability.
         if effect == "No Ability" {
             return candidates

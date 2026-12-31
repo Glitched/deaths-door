@@ -731,9 +731,10 @@ async fn add_status_effect(
                 Some(ExpiryChoice::Dusk) => Some(Expiry::Dusk),
                 Some(ExpiryChoice::Dawn) => Some(Expiry::Dawn),
                 Some(ExpiryChoice::Never) => None,
-                None => source
-                    .as_ref()
-                    .and_then(|s| game.default_expiry(s, &req.status_effect)),
+                None => match &source {
+                    Some(source) => game.default_expiry(source, &req.status_effect),
+                    None => game.agreed_expiry(&req.status_effect),
+                },
             };
             Ok::<_, AppError>(Some(EventPayload::StatusEffectAdded {
                 player_name: req.name.clone(),

@@ -43,7 +43,8 @@ impl Game {
         if self.setup.is_some() {
             return;
         }
-        let mut plan = Plan::load(&self.folder).unwrap_or_default();
+        let plan = Plan::load(&self.folder).filter(|plan| !plan.is_begun());
+        let mut plan = plan.unwrap_or_default();
         let game = self.state.as_ref().map(|state| state.base.game_id);
         if !plan.reaches(plan.step, game) {
             plan.step = Step::Characters;
@@ -69,9 +70,26 @@ impl Game {
     pub(super) fn pick_up_setup(&mut self, game: &GameStateBase, cx: &mut Context<App>) {
         let plan = Plan::load(&self.folder);
         let plan = plan.filter(|plan| plan.still_dealt(Some(game.game_id)));
-        let begun = !game.is_first_night || game.current_night_step != "Dusk";
-        if let Some(plan) = plan.filter(|_| !begun) {
+        match plan.filter(|_| is_new(game)) {
+            Some(plan) if plan.is_begun() => self.begun = Some(plan),
+            Some(plan) => self.open_setup(plan, cx),
+            None => {}
+        }
+    }
+
+    /// Nothing happened yet since the first night began.
+    pub fn can_unbegin(&self, game: &GameStateBase) -> bool {
+        let begun = self.begun.as_ref();
+        is_new(game) && begun.is_some_and(|plan| plan.still_dealt(Some(game.game_id)))
+    }
+
+    /// Back to the seats: somebody still has to see their role.
+    pub(super) fn unbegin(&mut self, cx: &mut Context<App>) {
+        if let Some(mut plan) = self.begun.take() {
+            plan.begin(false);
+            plan.save(&self.folder);
             self.open_setup(plan, cx);
+            self.follow_setup();
         }
     }
 
@@ -82,6 +100,17 @@ impl Game {
         };
         // A deal that failed was of what the plan was then.
         self.failed = None;
+        // Going on with a name still in the field means it too.
+        if matches!(act, Do::Go(_)) && setup.is_typed() {
+            let table = setup.act(Do::Enter);
+            if setup.problem.is_some() {
+                return;
+            }
+            self.seat(table, cx);
+        }
+        let Some(setup) = self.setup.as_deref_mut() else {
+            return;
+        };
         match act {
             Do::Go(step) if setup.plan.reaches(step, game) => {
                 setup.close();
@@ -91,9 +120,10 @@ impl Game {
             Do::Go(_) => {}
             Do::Resume => self.setup = None,
             Do::Begin => {
-                // It is the server's now, and the next game starts afresh.
-                self.setup = None;
-                Plan::forget(&self.folder);
+                // It is the server's now.
+                setup.plan.begin(true);
+                setup.plan.save(&self.folder);
+                self.begun = self.setup.take().map(|setup| setup.plan);
                 // Nobody should be able to look again at a character on a phone.
                 if state.base.should_reveal_roles {
                     self.show_on_phones(false, cx);
@@ -113,16 +143,18 @@ impl Game {
         self.send("That", vec![request], Then::Nothing, cx);
     }
 
-    /// Use new seating, if there is any, and keep the plan.
+    /// Use new seating, if there is any, and keep the plan. A game that was
+    /// dealt from it hears of what changed.
     pub fn seat(&mut self, table: Option<Table>, cx: &mut Context<App>) {
         let game = self.state.as_ref().map(|state| state.base.game_id);
         let Some(setup) = self.setup.as_deref_mut() else {
             return;
         };
         let request = table.and_then(|table| setup.plan.seat(table, game));
+        let requests: Vec<Request> = request.into_iter().chain(setup.plan.claim(game)).collect();
         setup.plan.save(&self.folder);
-        if let Some(request) = request {
-            self.send("That change", vec![request], Then::Nothing, cx);
+        if !requests.is_empty() {
+            self.send("That change", requests, Then::Nothing, cx);
         }
     }
 
@@ -142,10 +174,10 @@ impl Game {
         let next = match plan.step {
             Step::Script => Step::Players,
             Step::Players => Step::Characters,
-            Step::Characters if plan.still_dealt(game) => Step::Seats,
+            Step::Characters if plan.reaches(Step::Seats, game) => Step::Seats,
             Step::Characters => {
                 let ready = plan.bag().missing(plan.cast(), plan.players()).is_none();
-                if ready && plan.reaches(Step::Characters, game) {
+                if ready && !plan.still_dealt(game) && plan.reaches(Step::Characters, game) {
                     let deal = vec![plan.deal()];
                     self.send("Dealing", deal, Then::Dealt, cx);
                 }
@@ -169,7 +201,8 @@ impl Game {
             }
             Some(handing) => {
                 setup.plan.has_seen(&handing.to);
-                setup.handing = setup.next_to_look();
+                let next = setup.plan.after(&handing.to);
+                setup.handing = next.map(|to| Handing { to, shown: false });
                 setup.plan.save(&self.folder);
             }
             None => match setup.next_to_look().filter(|_| !setup.by_phone()) {
@@ -216,6 +249,11 @@ impl Game {
             setup.plan.save(&self.folder);
         }
     }
+}
+
+/// The first night has begun, and nobody was woken.
+fn is_new(game: &GameStateBase) -> bool {
+    game.is_first_night && game.phase == Phase::Night && game.current_night_step == "Dusk"
 }
 
 impl Setup {

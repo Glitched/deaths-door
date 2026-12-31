@@ -19,8 +19,8 @@ use super::marks::{self, Pointing};
 use super::play::{Over, Place};
 use super::start::frame;
 use super::theme::{
-    self, BRIGHT, BUTTON_OFF, GOLD, MUTED, RED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, headline,
-    in_rows, label, line, prose, title, u,
+    self, BRIGHT, BUTTON_OFF, GOLD, MUTED, RED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, fit_label,
+    headline, in_rows, label, line, prose, title, u,
 };
 use super::turn::{self, Edit, Turn, list, picked, polish, short};
 use super::{Act, App};
@@ -77,16 +77,21 @@ impl App {
                 self.mean("asleep".into(), cx);
                 return self.render_asleep(&wake, more, window);
             }
-            Over::Sheet(player) => return self.render_sheet(base, player, None, window, cx),
+            Over::Sheet(player) => {
+                let sheet = self.render_sheet(base, player, None, window, cx);
+                return sheet.relative().children(self.render_trouble(window));
+            }
             Over::Characters(about) => {
-                return self.render_characters(base, about.as_deref(), window, cx);
+                let page = self.render_characters(base, about.as_deref(), window, cx);
+                return page.relative().children(self.render_lost());
             }
             Over::Compose(card) => {
                 let compose = self.render_compose(base, &card, window, cx);
                 return compose.relative().children(self.render_lost());
             }
             Over::Shot(shot) => {
-                return self.render_sheet(base, shot.by, Some(&shot), window, cx);
+                let sheet = self.render_sheet(base, shot.by, Some(&shot), window, cx);
+                return sheet.relative().children(self.render_trouble(window));
             }
             _ => {}
         }
@@ -383,7 +388,10 @@ impl App {
             true => undo,
             false => undo.bg(rgb(BUTTON_OFF)).opacity(0.5),
         };
-        corner().child(undo).child(self.small_button(Act::Tv, "TV"))
+        let redo = game.can_redo();
+        let redo = redo.then(|| self.small_button(Act::Redo, "Put it back"));
+        let tv = self.small_button(Act::Tv, "TV");
+        corner().children(redo).child(undo).child(tv)
     }
 
     fn render_turn(
@@ -734,20 +742,22 @@ impl App {
             (text, next)
         };
         let ready = !turn.waiting && !(dawn && turn.warning.is_some());
-        let width = if first { 416. } else { 276. };
+        let play = self.game().expect("it is being shown");
+        let seats = first && play.can_unbegin(game);
+        let back = (!first || seats).then(|| {
+            self.button(Act::Back)
+                .w(u(112.))
+                .h(u(92.))
+                .mx(u(20.))
+                .child(line(if seats { "Seats" } else { "Back" }, 21., TEXT))
+        });
+        let width = if back.is_none() { 416. } else { 276. };
         let size = fit(&text, 30., width, window);
         let note = note.unwrap_or_default();
         self.mean(
             format!("{text} {} {}", turn.title, game.current_night_step),
             cx,
         );
-        let back = (!first).then(|| {
-            self.button(Act::Back)
-                .w(u(112.))
-                .h(u(92.))
-                .mx(u(20.))
-                .child(line("Back", 21., TEXT))
-        });
         div()
             .h(u(124.))
             .flex()
@@ -824,6 +834,39 @@ impl App {
                     .gap(u(14.))
                     .children(in_rows(6, choices)),
             )
+    }
+
+    /// Along the bottom of a sheet, which has no row at the top: that the last
+    /// change didn't work, or that the server can't be reached.
+    pub(super) fn render_trouble(&self, window: &Window) -> Option<Div> {
+        const ROOM: f32 = 620.;
+        let failed = self.game()?.failed.as_ref();
+        let Some(failed) = failed else {
+            return self.render_lost().map(|lost| div().child(lost));
+        };
+        let what = format!("{} did not work", failed.what);
+        let size = fit(&what, 21., 350., window);
+        let why = fit_label(&failed.why, 17., 350., window);
+        let bar = div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(u(ROOM))
+            .h(u(84.))
+            .px(u(26.))
+            .flex()
+            .items_center()
+            .gap(u(10.))
+            .bg(rgb(0x1c0607))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(line(what, size, WARNING))
+                    .child(label(failed.why.clone(), why, TEXT)),
+            );
+        let bar = bar.child(self.small_button(Act::TryAgain, "Try again"));
+        Some(bar.child(self.small_button(Act::CloseError, "Close")))
     }
 
     /// Along the bottom while the server can't be reached.

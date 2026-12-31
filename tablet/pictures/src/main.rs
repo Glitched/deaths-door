@@ -39,6 +39,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("moon", |r, _| moon(r)),
     ("moonlit", |r, _| moonlit(r)),
     ("violets", |r, _| violets(r)),
+    ("mend", |r, _| mend(r)),
     ("snv", |r, _| {
         edition(r, "sects_and_violets", SECTS_AND_VIOLETS, "s")
     }),

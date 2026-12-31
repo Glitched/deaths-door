@@ -63,6 +63,8 @@ pub enum Do {
     ShowOnPhones(bool),
     /// Whether they have seen their character on their phone.
     Seen(String, bool),
+    /// Hand the tablet to them rather than to whoever is next.
+    HandTo(String),
     StopHanding,
     Begin,
 }
@@ -147,6 +149,11 @@ impl Setup {
         self.lifted = None;
         self.moved = None;
         self.code = false;
+    }
+
+    /// A name was typed and neither added nor thrown away.
+    pub fn is_typed(&self) -> bool {
+        self.takes_names() && !self.field.text.trim().is_empty()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -294,6 +301,10 @@ impl Setup {
             Do::Code(large) => self.code = large,
             Do::Seen(name, true) => self.plan.has_seen(&name),
             Do::Seen(name, false) => self.plan.has_not_seen(&name),
+            Do::HandTo(to) => {
+                self.hide();
+                self.handing = Some(Handing { to, shown: false });
+            }
             Do::StopHanding => self.handing = None,
             // These need more than the plan.
             Do::Go(_) | Do::Resume | Do::About(_) | Do::ShowOnPhones(_) | Do::Begin => {}

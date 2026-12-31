@@ -4,10 +4,12 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, Bounds, Context, ElementInputHandler, EntityInputHandler, IntoElement, Pixels,
-    Point, Styled, UTF16Selection, Window, canvas, div, point, prelude::*, px, rgb,
+    AnyElement, Bounds, Context, ElementInputHandler, EntityInputHandler, IntoElement,
+    KeyDownEvent, Pixels, Point, Styled, UTF16Selection, Window, canvas, div, point, prelude::*,
+    px, rgb,
 };
 
+use super::plan::LONGEST;
 use super::setup::Do;
 use super::theme::{self, GOLD, OUTLINE, WHITE, line, u};
 use super::{Act, App};
@@ -68,15 +70,24 @@ impl Field {
 impl App {
     /// The field on the screen, and the most letters it takes.
     fn field(&mut self) -> Option<(&mut Field, usize)> {
-        let setup = self.game_mut()?.setup_mut()?;
+        let renames = self.renames();
+        let game = self.game_mut()?;
+        if renames {
+            return Some((&mut game.rename.field, LONGEST));
+        }
+        let setup = game.setup_mut()?;
         setup.takes_names().then_some(())?;
-        Some((&mut setup.field, super::plan::LONGEST))
+        Some((&mut setup.field, LONGEST))
     }
 
     pub(super) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         // Some keyboards send Enter as text.
         if text.contains(['\n', '\r']) {
-            return self.act(Act::Setup(Do::Enter), cx);
+            let enter = match self.renames() {
+                true => Act::Rename,
+                false => Act::Setup(Do::Enter),
+            };
+            return self.act(enter, cx);
         }
         if let Some((field, most)) = self.field() {
             field.replace(None, text, false, most);
@@ -85,15 +96,42 @@ impl App {
     }
 
     fn typed(&mut self, cx: &mut Context<Self>) {
-        if let Some(setup) = self.game_mut().and_then(|game| game.setup_mut()) {
-            setup.problem = None;
+        if let Some(game) = self.game_mut() {
+            game.rename.problem = None;
+            if let Some(setup) = game.setup_mut() {
+                setup.problem = None;
+            }
         }
         cx.notify();
     }
 
+    /// A key while a player's name is being changed on their sheet.
+    pub(super) fn rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        match event.keystroke.key.as_str() {
+            "enter" | "\n" | "\r" => self.act(Act::Rename, cx),
+            "backspace" => {
+                if let Some((field, _)) = self.field() {
+                    field.erase();
+                }
+                self.typed(cx);
+            }
+            "escape" => return false,
+            _ => {
+                // An open field gets its letters from the system.
+                let open = self.game().is_some_and(|game| game.rename.field.open);
+                let letters = event.keystroke.key_char.clone().filter(|_| !open);
+                let Some(letters) = letters else { return !open };
+                self.type_text(&letters, cx);
+            }
+        }
+        true
+    }
+
+    /// `act` opens the keyboard for it.
     pub(super) fn render_field(
         &self,
         field: &Field,
+        act: Act,
         hint: String,
         room: f32,
         window: &Window,
@@ -132,7 +170,7 @@ impl App {
             .child(line(shown, size, color))
             .children(after)
             .child(listen.absolute().inset_0())
-            .child(self.targets.over(Act::Setup(Do::Field)))
+            .child(self.targets.over(act))
             .into_any_element()
     }
 }
@@ -166,7 +204,11 @@ impl EntityInputHandler for App {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let field = &self.game()?.setup()?.field;
+        let game = self.game()?;
+        let field = match self.renames() {
+            true => &game.rename.field,
+            false => &game.setup()?.field,
+        };
         Some(field.wide(field.marked.clone()?))
     }
 

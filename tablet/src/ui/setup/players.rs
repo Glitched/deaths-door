@@ -202,7 +202,7 @@ impl App {
         let entry = div()
             .flex()
             .gap(u(12.))
-            .child(self.render_field(&setup.field, hint, 288., window, cx))
+            .child(self.render_field(&setup.field, Act::Setup(Do::Field), hint, 288., window, cx))
             .child(
                 self.button(Act::Setup(Do::Enter))
                     .w(u(104.))

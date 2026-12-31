@@ -2370,6 +2370,23 @@ async fn reminders_know_their_source_and_run_out() {
 }
 
 #[tokio::test]
+async fn a_reminder_ends_when_every_possible_source_says_so() {
+    let app = test_app();
+    post(
+        &app,
+        "/game/new",
+        json!({ "script_name": "bad_moon_rising" }),
+    )
+    .await;
+    add_player_with_role(&app, "Sal", "Sailor").await;
+    add_player_with_role(&app, "Ina", "Innkeeper").await;
+    let drunk = json!({ "name": "Sal", "status_effect": "Drunk" });
+    let (_, sal) = post(&app, "/players/add_status_effect", drunk).await;
+    let reminder = json!({ "name": "Drunk", "source": null, "expires": "dusk" });
+    assert_eq!(sal["reminders"], json!([reminder]));
+}
+
+#[tokio::test]
 async fn the_same_reminder_from_two_sources_stays_separate() {
     let app = test_app();
     script_game(

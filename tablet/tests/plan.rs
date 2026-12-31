@@ -95,6 +95,19 @@ fn filling_always_makes_a_bag_that_can_be_dealt() {
 }
 
 #[test]
+fn a_godfather_adds_or_removes_an_outsider() {
+    let cast = cast(ScriptName::BadMoonRising);
+    let mut counts = HashSet::new();
+    for _ in 0..60 {
+        let mut bag = bag(&["Godfather"]);
+        bag.fill(cast, 8);
+        assert_eq!(bag.missing(cast, 8), None);
+        counts.insert(bag.have(cast)[1]);
+    }
+    assert_eq!(counts, HashSet::from([0, 2]));
+}
+
+#[test]
 fn nobody_can_claim_to_be_the_drunk_or_the_lunatic() {
     for script in ScriptName::ALL {
         let cast = cast(script);
@@ -161,12 +174,12 @@ fn a_lunatic_believes_they_are_a_demon() {
     let cast = cast(ScriptName::BadMoonRising);
     let bag = bag(&["Lunatic", "Po"]);
     let beliefs = bag.beliefs(cast, "Lunatic");
-    assert_eq!(beliefs.len(), 3);
-    assert!(
-        beliefs
-            .iter()
-            .all(|c| c.category == CharacterType::Demon && c.name != "Po")
-    );
+    // Even the one who is in play.
+    assert_eq!(beliefs.len(), 4);
+    assert!(beliefs.iter().all(|c| c.category == CharacterType::Demon));
+    let mut bag = bag;
+    bag.believe("Lunatic", "Po");
+    assert_eq!(bag.believes["Lunatic"], "Po");
 }
 
 #[test]
@@ -234,8 +247,23 @@ fn a_dealt_game_follows_names_and_seats_but_not_a_new_bag() {
     more.add("Zoe".into());
     assert!(plan.seat(more, id).is_none() && !plan.still_dealt(id));
     let mut plan = before.clone();
-    plan.bag_mut().bluffs.clear();
+    plan.bag_mut().toggle("Imp");
     assert!(!plan.still_dealt(id));
+    // Other bluffs don't, but there have to be enough of them.
+    let mut plan = before.clone();
+    let old = plan.bag().bluffs[0].clone();
+    plan.bag_mut().bluff(&old);
+    assert!(plan.still_dealt(id) && !plan.reaches(Step::Seats, id));
+    assert!(plan.claim(id).is_none());
+    let bag = plan.bag();
+    let mut free = bag.free(plan.cast()).into_iter();
+    let new = free.find(|c| c.name != old && !bag.bluffs.contains(&c.name));
+    plan.bag_mut().bluff(&new.unwrap().name);
+    send(&table, plan.claim(id).expect("new bluffs"));
+    assert!(plan.reaches(Step::Seats, id) && plan.claim(id).is_none());
+    let bluffs = table.game().demon_bluffs;
+    let bluffs: Vec<String> = bluffs.into_iter().map(|b| b.name).collect();
+    assert_eq!(bluffs, plan.bag().bluffs);
     assert!(before.still_dealt(id) && !before.still_dealt(Some(Uuid::new_v4())));
 }
 

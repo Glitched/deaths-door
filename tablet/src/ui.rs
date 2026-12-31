@@ -80,10 +80,15 @@ pub enum Act {
     /// Change the card that is being made.
     Compose(Compose),
     Play,
+    /// Choose where the game runs. It goes on until another is started.
     Leave,
+    /// Back to it.
+    Stay,
     Covered,
     Uncover,
     Undo,
+    /// Put back what was undone.
+    Redo,
     TryAgain,
     CloseError,
     // The night.
@@ -115,6 +120,12 @@ pub enum Act {
     Reminder(String),
     /// Something else in place of the sheet, or again for the sheet.
     Leaf(Leaf),
+    /// Type a new name for them, and then use it.
+    Name,
+    Rename,
+    /// To the next seat, or the one before.
+    Along(isize),
+    RemovePlayer,
     /// They are this character now, or believe they are.
     Become(String),
     /// Whether their dead vote is spent.
@@ -192,6 +203,8 @@ pub struct App {
     address: String,
     error: Option<String>,
     screen: Screen,
+    /// Where the game runs is being changed, while it goes on.
+    leaving: bool,
     /// Hidden until held, after the tablet was put down or away.
     covered: bool,
     away_since: Option<Instant>,
@@ -232,6 +245,7 @@ impl App {
             elsewhere: false,
             error: None,
             screen: Screen::Start,
+            leaving: false,
             covered: false,
             away_since: None,
             focus,
@@ -244,6 +258,10 @@ impl App {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        if self.stays() {
+            self.leaving = false;
+            return;
+        }
         let session = if self.elsewhere {
             Session::connect(&self.address)
         } else {
@@ -258,6 +276,7 @@ impl App {
                     }
                 }
                 self.error = None;
+                self.leaving = false;
                 self.games += 1;
                 self.screen = Screen::Game(Box::new(Game::new(
                     self.games,
@@ -268,6 +287,14 @@ impl App {
             }
             Err(error) => self.error = Some(error.to_string()),
         }
+    }
+
+    /// It runs here already, and is to go on doing so.
+    fn stays(&self) -> bool {
+        let hosting = self
+            .game()
+            .is_some_and(|game| game.session.hosting.is_some());
+        hosting && !self.elsewhere
     }
 
     fn game(&self) -> Option<&Game> {
@@ -320,8 +347,8 @@ impl App {
                 cx.notify();
                 return;
             }
-            // Dropping the game stops hosting it.
-            Act::Leave => self.screen = Screen::Start,
+            Act::Leave => self.leaving = true,
+            Act::Stay => self.leaving = false,
             Act::Uncover => self.covered = false,
             Act::Covered | Act::Card => {}
             Act::Setup(Do::About(name)) => {
@@ -357,18 +384,25 @@ impl App {
         if self.covered || (event.is_held && key != "backspace") {
             return;
         }
-        if !command && self.setup_key(event, cx) {
+        if !command && !self.leaving && self.setup_key(event, cx) {
             // It would also be typed otherwise.
             cx.stop_propagation();
             return;
         }
-        let retold = self.game().filter(|game| game.over == Over::Nothing);
+        if self.renames() && !command && self.rename_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let retold = self
+            .game()
+            .filter(|game| game.over == Over::Nothing && !self.leaving);
         if !command && let Some(act) = retold.and_then(|game| game.rewind_key(key)) {
             return self.act(act, cx);
         }
-        let Some(game) = self.game() else {
+        let Some(game) = self.game().filter(|_| !self.leaving) else {
             match key {
                 "enter" => self.act(Act::Start, cx),
+                "escape" if self.leaving => self.act(Act::Stay, cx),
                 "backspace" if self.elsewhere => self.act(Act::Erase, cx),
                 _ if self.elsewhere && !command => {
                     let typed = event.keystroke.key_char.clone().unwrap_or_default();
@@ -381,6 +415,7 @@ impl App {
             return;
         };
         let act = match (key, &game.over) {
+            ("z", _) if command && event.keystroke.modifiers.shift => Act::Redo,
             ("z", _) if command => Act::Undo,
             ("escape" | "enter" | "space", Over::Card(_)) => Act::CloseCard,
             ("enter" | "space", Over::Asleep) => Act::ToSleep,
@@ -393,7 +428,7 @@ impl App {
             ("enter", Over::Compose(_)) => Act::Main,
             ("escape", Over::Shot(shot)) if !shot.told => Act::CloseSheet,
             ("enter", Over::Shot(_)) => Act::Main,
-            ("escape", Over::Edit(edit)) => Act::Edit(*edit),
+            ("escape" | "enter", Over::Edit(edit)) => Act::Edit(*edit),
             ("enter" | "escape", Over::Tv) => game.tv_main(),
             (key, Over::Nothing) => match game.key(key) {
                 Some(act) => act,
@@ -479,7 +514,7 @@ impl Render for App {
         theme::scale(window);
         let screen = if self.covered {
             self.render_cover(window, cx).into_any_element()
-        } else if self.game().is_none() {
+        } else if self.game().is_none() || self.leaving {
             self.render_start(window).into_any_element()
         } else {
             self.render_game(window, cx).into_any_element()

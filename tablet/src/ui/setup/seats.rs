@@ -76,11 +76,17 @@ impl App {
             .child(line((total - waiting.len()).to_string(), 76., WHITE).line_height(u(84.)))
             .child(line(format!("of {total} have seen their role"), 26., BRIGHT).mb(u(12.)));
         let still = next.is_some().then(|| {
-            // All of them, smaller when there are many.
-            let size = if waiting.len() > 8 { 24. } else { 32. };
+            let names = waiting.iter().map(|name| {
+                let act = Act::Setup(Do::HandTo(name.clone()));
+                (name.clone(), act, false)
+            });
             div()
-                .child(label("Still to look", 18., MUTED))
-                .child(balanced(waiting.join(", "), size, WHITE, SIDE, window))
+                .child(label(
+                    "Still to look. Tap a name to go to them first.",
+                    18.,
+                    MUTED,
+                ))
+                .child(self.render_grid(names.collect(), window).mt(u(8.)))
         });
         let by_phone = phones.then(|| self.render_phones(state, &waiting, window));
         let right = div()
@@ -419,8 +425,7 @@ impl App {
         let head = format!("You are the {}", polish(&character.name));
         let side = if evil { "You are evil" } else { "You are good" };
         let rule = polish(&character.description).replace(['[', ']'], "");
-        let after = self.setup().plan.waiting();
-        let then = match after.iter().find(|n| *n != name) {
+        let then = match self.setup().plan.after(name) {
             Some(next) => format!("Then pass the tablet to {next}"),
             None => "Then give the tablet back".into(),
         };

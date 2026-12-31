@@ -273,7 +273,8 @@ impl Bag {
         let kind = cast.iter().find(|c| c.name == unaware);
         let kind = kind.and_then(believes_a);
         let free = cast.iter().filter(|c| Some(c.category) == kind);
-        free.filter(|c| !self.characters.contains(&c.name))
+        // The Lunatic may think they are the very Demon who is in play.
+        free.filter(|c| unaware == "Lunatic" || !self.characters.contains(&c.name))
             .collect()
     }
 
@@ -320,7 +321,7 @@ impl Bag {
     fn tidy(&mut self) {
         let held = &self.characters;
         self.believes
-            .retain(|who, name| held.contains(who) && !held.contains(name));
+            .retain(|who, name| held.contains(who) && (who == "Lunatic" || !held.contains(name)));
         let believed: Vec<&String> = self.believes.values().collect();
         self.bluffs
             .retain(|b| !held.contains(b) && !believed.contains(&b));
@@ -330,8 +331,14 @@ impl Bag {
     pub fn fill(&mut self, cast: &'static [Character], players: usize) {
         // Those that change the count come first.
         for kind_ in [3, 2, 1, 0] {
+            // Where the storyteller has a choice of how many Outsiders, so has this.
+            let have = self.have(cast);
+            let mut counts = self.allowed(cast, players);
+            counts.retain(|count| count[0] >= have[0] && count[1] >= have[1]);
+            let outsiders = take_random(&mut counts).filter(|_| kind_ == 1);
             loop {
-                if self.have(cast)[kind_] >= self.need(cast, players)[kind_] {
+                let need = outsiders.unwrap_or_else(|| self.need(cast, players));
+                if self.have(cast)[kind_] >= need[kind_] {
                     break;
                 }
                 let mut choices: Vec<&Character> = cast
@@ -357,6 +364,7 @@ impl Bag {
         for unaware in self.unaware(cast) {
             if !self.believes.contains_key(&unaware.name) {
                 let mut choices = self.beliefs(cast, &unaware.name);
+                choices.retain(|c| !self.characters.contains(&c.name));
                 choices.retain(|c| !self.bluffs.contains(&c.name));
                 choices.retain(|c| !self.believes.values().any(|b| *b == c.name));
                 if let Some(choice) = take_random(&mut choices) {
@@ -415,6 +423,21 @@ impl Bag {
         parts
     }
 
+    /// The Demon has enough of them to claim.
+    pub fn has_bluffs(&self, players: usize) -> bool {
+        !needs_bluffs(players) || self.bluffs.len() == 3
+    }
+
+    /// The same cards would be dealt.
+    fn deals_like(&self, other: &Self) -> bool {
+        let sorted = |bag: &Self| {
+            let mut characters = bag.characters.clone();
+            characters.sort();
+            characters
+        };
+        sorted(self) == sorted(other) && self.believes == other.believes
+    }
+
     /// What still has to be chosen before it can be dealt.
     pub fn missing(&self, cast: &'static [Character], players: usize) -> Option<String> {
         if let Some((_, off)) = self.off(cast, players).first() {
@@ -425,7 +448,7 @@ impl Bag {
             return Some(format!("Choose who the {} thinks they are", who.name));
         }
         let more = 3 - self.bluffs.len();
-        (needs_bluffs(players) && more > 0).then(|| match more {
+        (!self.has_bluffs(players)).then(|| match more {
             1 => "Choose 1 more bluff".into(),
             _ => format!("Choose {more} more bluffs"),
         })
@@ -450,6 +473,9 @@ pub struct Dealt {
     pub game: Uuid,
     /// Who has seen their character.
     pub seen: Vec<String>,
+    /// Its first night began, so the next game starts afresh.
+    #[serde(default)]
+    pub begun: bool,
     names: Vec<String>,
     script: ScriptName,
     bag: Bag,
@@ -522,12 +548,12 @@ impl Plan {
         match step {
             Step::Script | Step::Players => true,
             Step::Characters => self.players() >= FEWEST,
-            Step::Seats => self.still_dealt(game),
+            Step::Seats => self.still_dealt(game) && self.bag().has_bluffs(self.players()),
         }
     }
 
-    /// The game being played was dealt from this, and only seats and spelling
-    /// changed since.
+    /// The game being played was dealt from this, and only seats, spelling, and
+    /// bluffs changed since.
     pub fn still_dealt(&self, game: Option<Uuid>) -> bool {
         self.dealt.as_ref().is_some_and(|dealt| {
             let mut now: Vec<&String> = self.table.names.iter().collect();
@@ -536,7 +562,7 @@ impl Plan {
             then.sort();
             Some(dealt.game) == game
                 && dealt.script == self.script
-                && dealt.bag == self.bag()
+                && dealt.bag.deals_like(&self.bag())
                 && now == then
         })
     }
@@ -559,11 +585,35 @@ impl Plan {
         self.dealt = Some(Dealt {
             game,
             seen: Vec::new(),
+            begun: false,
             names: self.table.names.clone(),
             script: self.script,
             bag: self.bag(),
         });
         self.step = Step::Seats;
+    }
+
+    /// Its first night began, or didn't after all.
+    pub fn begin(&mut self, begun: bool) {
+        if let Some(dealt) = &mut self.dealt {
+            dealt.begun = begun;
+        }
+    }
+
+    pub fn is_begun(&self) -> bool {
+        self.dealt.as_ref().is_some_and(|dealt| dealt.begun)
+    }
+
+    /// Tell a game that was already dealt of other bluffs, once there are enough.
+    pub fn claim(&mut self, game: Option<Uuid>) -> Option<Request> {
+        let bluffs = self.bag().bluffs;
+        let ready = self.still_dealt(game) && bluffs.len() == 3;
+        let dealt = self.dealt.as_mut().filter(|_| ready)?;
+        if dealt.bag.bluffs == bluffs {
+            return None;
+        }
+        dealt.bag.bluffs.clone_from(&bluffs);
+        Some(Request::new("/game/bluffs", json!({ "bluffs": bluffs })))
     }
 
     /// Change the table. If the game was dealt already, this is what tells it:
@@ -617,6 +667,15 @@ impl Plan {
         let seen = self.dealt.as_ref().map_or(&[][..], |d| &d.seen);
         let names = self.table.names.iter();
         names.filter(|n| !seen.contains(n)).cloned().collect()
+    }
+
+    /// Who looks next once `name` has: whoever is left, going on round the table.
+    pub fn after(&self, name: &str) -> Option<String> {
+        let names = &self.table.names;
+        let at = names.iter().position(|n| n == name).map_or(0, |at| at + 1);
+        let waiting = self.waiting();
+        let mut round = names.iter().cycle().skip(at).take(names.len());
+        round.find(|n| *n != name && waiting.contains(n)).cloned()
     }
 
     /// They haven't looked after all.

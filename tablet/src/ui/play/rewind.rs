@@ -3,7 +3,7 @@
 use deaths_door::routes::game::HistoryResponse;
 use uuid::Uuid;
 
-use super::super::rewind::{Before, Do, How};
+use super::super::rewind::Do;
 use super::super::story::Story;
 use super::*;
 
@@ -160,25 +160,29 @@ impl Game {
     }
 
     fn go_back(&mut self, thing: usize, how: How, cx: &mut Context<App>) {
-        let (Some(story), Some(here)) = (self.current_story(), self.checkpoint()) else {
+        let (Some(story), Some(before)) = (self.current_story(), self.before(how)) else {
             return;
         };
         if self.pending > 0 {
             return;
         }
         let version = story.version_after(thing);
-        let before = Before {
-            how,
-            game: story.game,
-            here,
-            past: self.past.clone(),
-        };
         let request = match how {
             How::Undo => Request::new("/game/rewind", json!({ "to_version": version })),
             How::Copy => Request::new("/game/fork", json!({ "from_version": version })),
         };
         let then = Then::WentBack(version, Box::new(before));
         self.send("Going back", vec![request], then, cx);
+    }
+
+    /// How everything is now, to come back to.
+    pub(super) fn before(&self, how: How) -> Option<Before> {
+        Some(Before {
+            how,
+            game: self.state.as_ref()?.base.game_id,
+            here: self.checkpoint()?,
+            past: self.past.clone(),
+        })
     }
 
     pub(super) fn went_back(&mut self, version: i64, before: Before) {
@@ -209,6 +213,10 @@ impl Game {
         if let Some(rewind) = self.rewind.as_deref_mut() {
             rewind.picked = None;
             rewind.undone.push(before);
+            // Undone the short way before, and no longer what comes next.
+            self.undone.clear();
+        } else {
+            self.undone.push(before);
         }
     }
 
@@ -247,6 +255,8 @@ impl Game {
         if let Some(rewind) = self.rewind.as_deref_mut() {
             rewind.picked = None;
             rewind.undone.pop();
+        } else {
+            self.undone.pop();
         }
     }
 

@@ -19,7 +19,11 @@ impl App {
             (
                 "Use this tablet",
                 "The TV opens a page from the tablet. Keep the tablet awake while you play.",
-                "Start on this tablet",
+                if self.stays() {
+                    "Back to the game"
+                } else {
+                    "Start on this tablet"
+                },
             )
         } else {
             (
@@ -63,7 +67,12 @@ impl App {
                 .gap(u(20.))
                 .child(prose(head, 48., WHITE).line_height(u(54.)))
                 .child(prose(say, 26., BRIGHT))
-                .children(error),
+                .children(error)
+                .children((self.leaving && !self.stays()).then(|| {
+                    let back = self.button(Act::Stay).h(u(60.)).px(u(20.));
+                    let back = back.child(line("Back to the game", 21., TEXT));
+                    div().flex().child(back)
+                })),
             div()
                 .flex()
                 .child(self.main_button(Act::Start, main, String::new(), ready, 30.)),

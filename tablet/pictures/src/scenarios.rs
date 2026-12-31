@@ -602,6 +602,16 @@ pub fn trouble(r: &mut Rig, port: u16) {
     r.pick("Sam");
     r.draw(20);
     r.shot("83-failed");
+    let sam = r.id("Sam");
+    r.act(Act::Sheet(sam));
+    r.act(Act::Reminder("Safe".into()));
+    r.draw(20);
+    r.shot("83b-failed-on-sheet");
+    assert!(r.shows(Act::TryAgain));
+    r.tap(Act::CloseError);
+    r.tap(Act::CloseSheet);
+    r.pick("Sam");
+    r.draw(20);
     let _host = Session::host(&folder.join("games.db"), port + 50).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     r.draw(30);
@@ -1050,6 +1060,10 @@ impl Rig {
         self.shows(Act::Setup(act))
     }
     fn typed(&mut self, name: &str) {
+        self.letters(name);
+        self.key("enter");
+    }
+    fn letters(&mut self, name: &str) {
         for c in name.chars() {
             let k = Keystroke {
                 modifiers: Modifiers::default(),
@@ -1063,7 +1077,6 @@ impl Rig {
                 .unwrap();
         }
         self.draw(1);
-        self.key("enter");
     }
     /// Through the keyboard on the screen.
     fn written(&mut self, name: &str) {
@@ -2382,7 +2395,7 @@ pub fn witch(r: &mut Rig) {
     r.draw(9);
     r.shot("u08-evil");
     r.tap(Act::Main);
-    assert_eq!(r.base(|s| s.base.winner.clone()), Some(Alignment::Evil));
+    assert_eq!(r.base(|s| s.base.winner), Some(Alignment::Evil));
 }
 
 /// What saves people from execution, and what follows it.
@@ -2584,4 +2597,165 @@ pub fn violets(r: &mut Rig) {
     r.draw(9);
     r.go("Juggler");
     r.shot("y09-juggler");
+}
+
+/// Taking things back, and changing who sits where, once the game is going.
+pub fn mend(r: &mut Rig) {
+    use deaths_door_tablet::ui::sheet::Leaf;
+    r.play();
+    let names = [
+        "Theo", "Maya", "Nora", "Diego", "Chloe", "Ben", "Aisha", "Sam",
+    ];
+    if r.shows(Act::NewGame) {
+        r.tap(Act::NewGame);
+    }
+    r.set(Do::Go(Step::Players));
+    for name in &names[..7] {
+        r.typed(name);
+    }
+    // Still in the field when going on.
+    r.letters(names[7]);
+    r.tap(Act::Setup(Do::CloseUp));
+    r.main();
+    r.draw(6);
+    r.set(Do::Fill);
+    r.main();
+    r.draw(6);
+    assert_eq!(r.names(), names);
+    r.shot("x01-names-to-tap");
+    r.set(Do::HandTo("Diego".into()));
+    r.shot("x02-diego-first");
+    for _ in 0..2 {
+        r.draw(9);
+        r.main();
+    }
+    r.shot("x03-then-chloe");
+    r.set(Do::StopHanding);
+    // Another bluff doesn't deal again.
+    r.set(Do::Go(Step::Characters));
+    let bluffs = |r: &Rig| {
+        r.base(|s| {
+            let bluffs = s.base.demon_bluffs.iter();
+            bluffs.map(|b| b.name.clone()).collect::<Vec<_>>()
+        })
+    };
+    let roles: Vec<String> = r.names().iter().map(|n| r.role(n)).collect();
+    let old = bluffs(r);
+    r.set(Do::Bluff(old[0].clone()));
+    r.shot("x04-a-bluff-short");
+    r.set(Do::Fill);
+    r.draw(6);
+    r.main();
+    assert!(r.has_button(Do::Begin));
+    assert_eq!(bluffs(r)[..2], old[1..]);
+    let now: Vec<String> = r.names().iter().map(|n| r.role(n)).collect();
+    assert_eq!(now, roles, "nobody was dealt again");
+    r.set(Do::Begin);
+    r.draw(9);
+    r.shot("x05-dusk");
+    r.tap(Act::Back);
+    r.shot("x06-seats-again");
+    assert!(r.has_button(Do::Begin));
+    r.set(Do::Begin);
+    r.draw(9);
+
+    // A new name and seat, and out of the game.
+    let maya = r.id("Maya");
+    r.act(Act::Sheet(maya));
+    r.shot("x07-sheet");
+    r.tap(Act::Leaf(Leaf::Seat));
+    r.shot("x08-name-or-seat");
+    r.typed("n");
+    r.draw(6);
+    assert_eq!(r.names()[1], "Mayan");
+    r.tap(Act::Along(1));
+    r.draw(6);
+    assert_eq!(r.names()[2], "Mayan");
+    for _ in 0..5 {
+        r.key("backspace");
+    }
+    r.typed("ben");
+    r.shot("x09-taken");
+    r.key("escape");
+    r.tap(Act::Leaf(Leaf::Seat));
+    r.tap(Act::RemovePlayer);
+    r.draw(6);
+    assert_eq!(r.names().len(), 7);
+    r.shot("x10-removed");
+    r.tap(Act::Undo);
+    r.draw(6);
+    assert_eq!(r.names().len(), 8);
+    r.shot("x11-put-it-back");
+    r.tap(Act::Redo);
+    r.draw(6);
+    assert_eq!(r.names().len(), 7);
+    r.tap(Act::Undo);
+    r.draw(6);
+
+    // Dead by mistake: what ended with them comes back.
+    r.game(
+        "sects_and_violets",
+        &[
+            ("Vig", "Vortox"),
+            ("Wit", "Witch"),
+            ("Clo", "Clockmaker"),
+            ("Mut", "Mutant"),
+            ("Ora", "Oracle"),
+            ("Sag", "Sage"),
+        ],
+    );
+    r.act(Act::Play);
+    r.post(
+        "/players/add_status_effect",
+        json!({ "name": "Clo", "status_effect": "Cursed", "source": "Wit" }),
+    );
+    r.draw(6);
+    let witch = r.id("Wit");
+    r.act(Act::Sheet(witch));
+    r.tap(Act::Alive(false));
+    r.draw(6);
+    assert!(!r.alive("Wit") && !r.has("Clo", "Cursed"));
+    r.tap(Act::Alive(true));
+    r.draw(6);
+    assert!(r.alive("Wit") && r.has("Clo", "Cursed"));
+    r.tap(Act::CloseSheet);
+
+    // Where nobody is chosen, a name opens its sheet.
+    r.go("Clockmaker");
+    r.pick("Ora");
+    assert!(r.shows(Act::CloseSheet));
+    r.tap(Act::CloseSheet);
+
+    // A death nobody knows of yet looks and stays the same by day.
+    r.post(
+        "/players/set_alive",
+        json!({ "name": "Sag", "is_alive": false }),
+    );
+    r.post("/game/day/begin", json!({}));
+    r.draw(9);
+    let sage = r.id("Sag");
+    r.act(Act::Sheet(sage));
+    r.tap(Act::Alive(true));
+    r.draw(6);
+    assert!(!r.alive("Sag"));
+    r.tap(Act::Alive(false));
+    r.draw(6);
+    assert!(r.base(|s| s.base.deaths_to_announce.is_empty()));
+    r.shot("x12-announced");
+    r.tap(Act::CloseSheet);
+
+    // Where it runs is only changed once it runs elsewhere.
+    r.tap(Act::Tv);
+    r.tap(Act::Leave);
+    r.shot("x13-leaving");
+    r.post(
+        "/players/set_alive",
+        json!({ "name": "Ora", "is_alive": false }),
+    );
+    r.draw(6);
+    r.tap(Act::Elsewhere);
+    r.shot("x14-elsewhere");
+    r.tap(Act::Stay);
+    r.act(Act::Play);
+    assert!(!r.alive("Ora"), "it kept up meanwhile");
 }
