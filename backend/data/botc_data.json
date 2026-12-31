@@ -15,7 +15,7 @@
         },
         {
           "name": "Librarian",
-          "description": "You start knowing that 1 of 2 players is a particular Outsider. (Or that zero are in play)",
+          "description": "You start knowing that 1 of 2 players is a particular Outsider. (Or that zero are in play.)",
           "icon_path": "librarian.png",
           "alignment": "good",
           "category": "townsfolk",
@@ -53,7 +53,7 @@
         },
         {
           "name": "Fortune Teller",
-          "description": "Each night, choose 2 players: you learn if either is a Demon. There is 1 good player that registers falsely to you.",
+          "description": "Each night, choose 2 players: you learn if either is a Demon. There is a good player that registers as a Demon to you.",
           "icon_path": "fortuneteller.png",
           "alignment": "good",
           "category": "townsfolk",
@@ -63,7 +63,7 @@
         },
         {
           "name": "Undertaker",
-          "description": "Each night*, you learn a character that died by execution today.",
+          "description": "Each night*, you learn which character died by execution today.",
           "icon_path": "undertaker.png",
           "alignment": "good",
           "category": "townsfolk",
@@ -109,7 +109,7 @@
         },
         {
           "name": "Virgin",
-          "description": "The 1st time you are nominated, if the nominator is a Townsfolk, they are executed.",
+          "description": "The 1st time you are nominated, if the nominator is a Townsfolk, they are executed immediately.",
           "icon_path": "virgin.png",
           "alignment": "good",
           "category": "townsfolk",
@@ -137,7 +137,7 @@
         },
         {
           "name": "Mayor",
-          "description": "If no execution occurs while only 3 players live, you win. If you die at night, another player might die instead.",
+          "description": "If only 3 players live & no execution occurs, your team wins. If you die at night, another player might die instead.",
           "icon_path": "mayor.png",
           "alignment": "good",
           "category": "townsfolk",
@@ -145,7 +145,7 @@
         },
         {
           "name": "Butler",
-          "description": "Each night, choose a player (not yourself): tomorrow, you may only vote if they are. You cannot be drunk or poisoned.",
+          "description": "Each night, choose a player (not yourself): tomorrow, you may only vote if they are voting too.",
           "icon_path": "butler.png",
           "alignment": "good",
           "category": "outsider",
@@ -161,7 +161,7 @@
         },
         {
           "name": "Drunk",
-          "description": "You do not know you are the Drunk. You think you are a Townsfolk, but your ability malfunctions.",
+          "description": "You do not know you are the Drunk. You think you are a Townsfolk character, but you are not.",
           "icon_path": "drunk.png",
           "alignment": "good",
           "category": "outsider",
@@ -180,7 +180,7 @@
         },
         {
           "name": "Saint",
-          "description": "If you die by execution, you lose.",
+          "description": "If you die by execution, your team loses.",
           "icon_path": "saint.png",
           "alignment": "good",
           "category": "outsider",
@@ -188,7 +188,7 @@
         },
         {
           "name": "Poisoner",
-          "description": "Each night, choose a player: their ability malfunctions tonight and tomorrow day.",
+          "description": "Each night, choose a player: they are poisoned tonight and tomorrow day.",
           "icon_path": "poisoner.png",
           "alignment": "evil",
           "category": "minion",
@@ -212,7 +212,7 @@
         },
         {
           "name": "Baron",
-          "description": "You have no ability. [There are 2 extra Outsiders in play]",
+          "description": "There are extra Outsiders in play. [+2 Outsiders]",
           "icon_path": "baron.png",
           "alignment": "evil",
           "category": "minion",
@@ -220,7 +220,7 @@
         },
         {
           "name": "Scarlet Woman",
-          "description": "If there are 5 or more players alive & the Demon dies, you become the Demon. (Travellers do not count)",
+          "description": "If there are 5 or more players alive & the Demon dies, you become the Demon. (Travellers don't count.)",
           "icon_path": "scarletwoman.png",
           "alignment": "evil",
           "category": "minion",
@@ -230,7 +230,7 @@
         },
         {
           "name": "Imp",
-          "description": "Each night*, choose a player: they die. If you chose yourself, you die & a Minion becomes the Imp.",
+          "description": "Each night*, choose a player: they die. If you kill yourself this way, a Minion becomes the Imp.",
           "icon_path": "imp.png",
           "alignment": "evil",
           "category": "demon",
@@ -242,7 +242,7 @@
       "travelers": [
         {
           "name": "Thief",
-          "description": "Each night, choose a player (not yourself); their vote counts negatively tomorrow.",
+          "description": "Each night, choose a player (not yourself): their vote counts negatively tomorrow.",
           "icon_path": "thief.png",
           "alignment": "unknown",
           "category": "traveler",
@@ -258,7 +258,7 @@
         },
         {
           "name": "Bureaucrat",
-          "description": "Each night, choose a player (not yourself); their vote counts as 3 votes tomorrow.",
+          "description": "Each night, choose a player (not yourself): their vote counts as 3 votes tomorrow.",
           "icon_path": "bureaucrat.png",
           "alignment": "unknown",
           "category": "traveler",
@@ -290,7 +290,7 @@
         },
         {
           "name": "Beggar",
-          "description": "You must use a vote token to vote. Dead players may choose to give you theirs. If so, you learn their alignment. You are sober & healthy.",
+          "description": "You must use a vote token to vote. If a dead player gives you theirs, you learn their alignment. You are sober & healthy.",
           "icon_path": "beggar.png",
           "alignment": "unknown",
           "category": "traveler",
@@ -626,7 +626,7 @@
         },
         {
           "name": "Mutant",
-          "description": "If you are \"mad\" about being an Outsider, you might be executed.",
+          "description": "If you are \u201cmad\u201d about being an Outsider, you might be executed.",
           "icon_path": "mutant.png",
           "alignment": "good",
           "category": "outsider",
@@ -693,7 +693,7 @@
         },
         {
           "name": "Cerenovus",
-          "description": "Each night, choose a player & a good character: they are \"mad\" they are this character tomorrow, or might be executed.",
+          "description": "Each night, choose a player & a good character: they are \u201cmad\u201d they are this character tomorrow, or might be executed.",
           "icon_path": "cerenovus.png",
           "alignment": "evil",
           "category": "minion",
@@ -1435,7 +1435,7 @@
       "travelers": [
         {
           "name": "Apprentice",
-          "description": "On your 1st night, you gain a Townsfolk ability (if good) or a Minion ability (if evil).",
+          "description": "On your 1st night, you gain a Townsfolk ability (if good), or a Minion ability (if evil).",
           "icon_path": "apprentice.png",
           "alignment": "unknown",
           "category": "traveler",
