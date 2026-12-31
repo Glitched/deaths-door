@@ -16,6 +16,7 @@ use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::{GameStateBase, GameStateResponse};
 use deaths_door::status_effect::PlayerId;
 use gpui::{ActivityGuard, Bounds, Context, Pixels, ScrollHandle, Task};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ use super::turn::{self, Draft, Edit, Face, Picks, Turn, picked};
 use super::{Act, App, SETTLE, sheet};
 use crate::link::{Request, Update};
 use crate::session::Session;
+use crate::settings;
 
 /// What covers part or all of the screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +76,7 @@ pub enum Copied {
 }
 
 /// Where the night is, when it isn't simply at the server's step.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     Step,
     /// Telling a Minion that they are the Imp now.
@@ -87,6 +89,19 @@ pub enum Place {
 }
 
 type Drafts = HashMap<String, Draft>;
+
+/// What was decided tonight and the server doesn't hold, kept in case the app
+/// is closed.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Night {
+    game: Uuid,
+    day_number: u32,
+    version: i64,
+    drafts: Drafts,
+    place: Place,
+}
+
+const NIGHT: &str = "night.json";
 
 /// Enough to undo what came after.
 #[derive(Clone)]
@@ -119,6 +134,8 @@ enum Then {
     Aside,
     /// Go to the step after this one.
     Next(String),
+    /// Go to this step.
+    Go(String),
     Place(Place),
     /// This death was announced.
     Announced(String),
@@ -178,6 +195,8 @@ pub struct Game {
     pending: usize,
     /// The same, for hands and the timer.
     aside: usize,
+    /// The night as it was last kept.
+    kept: Option<Night>,
     /// What the main button does, and since when.
     meaning: (String, Option<Instant>),
     /// Where the hand came from, is going, and since when.
@@ -264,6 +283,7 @@ impl Game {
             marked: false,
             pending: 0,
             aside: 0,
+            kept: None,
             meaning: (String::new(), None),
             hand: None,
             row: ScrollHandle::new(),
@@ -323,6 +343,7 @@ impl Game {
             }
         } else {
             self.new_day(&state.base, false);
+            self.pick_up_night(&state.base);
             self.pick_up_setup(&state.base, cx);
         }
         let same = old.as_ref();
@@ -344,9 +365,11 @@ impl Game {
         self.follow_story(cx);
     }
 
+    /// What this session did, or else the last thing that happened in the game.
+    /// Dealing it is the first, and can't be undone.
     pub fn can_undo(&self) -> bool {
-        let events = self.state.as_ref().is_some_and(|s| s.base.version > 1);
-        !self.past.is_empty() || events
+        let story = || self.current_story().is_some_and(|s| s.things.len() > 1);
+        !self.past.is_empty() || story()
     }
 
     /// Before a change, so that it can be undone.
@@ -354,6 +377,44 @@ impl Game {
         if let Some(here) = self.checkpoint() {
             self.marked = true;
             self.past.push(here);
+        }
+    }
+
+    /// Write down what was decided tonight, once the server has the rest.
+    pub fn keep_night(&mut self) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let game = &state.base;
+        if self.pending > 0 || self.failed.is_some() || game.phase == Phase::Day {
+            return;
+        }
+        let night = Some(Night {
+            game: game.game_id,
+            day_number: game.day_number,
+            version: game.version,
+            drafts: self.drafts.clone(),
+            place: self.place.clone(),
+        });
+        if night != self.kept {
+            if let Err(error) = settings::save(&self.folder, NIGHT, &night) {
+                eprintln!("deaths-door: can't keep tonight's choices: {error}");
+            }
+            self.kept = night;
+        }
+    }
+
+    /// The app was closed during this night.
+    fn pick_up_night(&mut self, game: &GameStateBase) {
+        let night: Option<Night> = settings::load(&self.folder, NIGHT);
+        let tonight = |night: &Night| {
+            let same = (night.game, night.day_number) == (game.game_id, game.day_number);
+            // If less has happened, some of it was undone since.
+            same && game.phase == Phase::Night && game.version >= night.version
+        };
+        if let Some(night) = night.filter(tonight) {
+            self.drafts = night.drafts;
+            self.place = night.place;
         }
     }
 
@@ -388,6 +449,7 @@ impl Game {
                         game.follow_up(then, cx);
                         game.follow_vote();
                         game.follow_setup();
+                        game.keep_night();
                     }
                     Ok(Err(failure)) => {
                         *game.under_way(aside) -= 1;
@@ -420,6 +482,7 @@ impl Game {
         match then {
             Then::Nothing | Then::Aside => {}
             Then::Next(from) => self.next(&from, cx),
+            Then::Go(step) => self.go(&step, cx),
             Then::Place(place) => self.place = place,
             Then::Announced(name) => self.today.announced(name),
             Then::View(View::Nominate) => self.today.new_nomination(),
@@ -492,16 +555,33 @@ impl Game {
                 for step in self.row_steps(game) {
                     let draft = self.draft(step);
                     let turn = Turn::new(game, step, &draft);
-                    let attacks = matches!(Picks::of(step), Picks::Attack(_) | Picks::Handover(_));
-                    let victims = turn.victims.iter().filter(|(_, dies)| *dies);
+                    let certain = !turn.lacks_heir();
+                    let victims = turn.victims.iter().filter(|(_, dies)| *dies && certain);
                     dying.extend(victims.map(|(name, _)| name.clone()));
-                    if turn.waiting && !draft.done && (attacks || step.step.name == "Poisoner") {
+                    if turn.waiting && !draft.done {
                         unfinished.push(turn.title);
                     }
+                }
+                if let Some(Place::NewImp { new, .. }) = self.new_imp()
+                    && !self.told_new_imp()
+                {
+                    unfinished.push(format!("telling {new} they are the Imp"));
                 }
                 Turn::dawn(game, &dying, &unfinished)
             }
         }
+    }
+
+    /// Telling whoever took over from the Imp tonight, for the rest of the night.
+    pub fn new_imp(&self) -> Option<Place> {
+        let imp = self.drafts.get("Imp").filter(|draft| draft.done)?;
+        let (old, new) = (imp.by.clone()?, imp.heir.clone()?);
+        Some(Place::NewImp { old, new })
+    }
+
+    pub fn told_new_imp(&self) -> bool {
+        let told = self.drafts.get("New Imp");
+        told.is_some_and(|draft| !draft.seen.is_empty())
     }
 
     /// The draft that goes with what is on the screen.
@@ -547,6 +627,10 @@ impl Game {
         let now = cx.background_executor().now();
         self.marked = false;
         self.keep_peeking(&act, cx);
+        let act = match self.failed.is_some() {
+            true => self.after_failure(act, cx),
+            false => act,
+        };
         if self.setup.is_some() && self.over == Over::Nothing {
             match act {
                 Act::Main if self.settled(now) => return self.main_of_setup(&state, cx),
@@ -587,7 +671,19 @@ impl Game {
             Act::Undo => self.undo(&state, cx),
             Act::Main if self.settled(now) => self.main(&state, cx),
             Act::Back => self.back(game, cx),
-            Act::Go(step) => self.go(&step, cx),
+            Act::Go(step) => {
+                // Going on past a step carries it out, however that is done.
+                let at = |name: &str| game.night_steps.iter().position(|s| s.step.name == name);
+                match at(&step) > at(&game.current_night_step) && game.phase == Phase::Night {
+                    true => self.leave(game, Then::Go(step), cx),
+                    false => self.go(&step, cx),
+                }
+            }
+            Act::GoToNewImp => {
+                if let Some(new_imp) = self.new_imp() {
+                    self.place = new_imp;
+                }
+            }
             Act::Dawn => self.leave(game, Then::Place(Place::Dawn), cx),
             Act::Seat(player) => {
                 let player = game.players.iter().find(|p| p.id == player);
@@ -706,6 +802,39 @@ impl Game {
         }
     }
 
+    /// What a press means while the last change hasn't happened: it is tried
+    /// again, or else forgotten, so that nothing expects it to have.
+    fn after_failure(&mut self, act: Act, cx: &mut Context<App>) -> Act {
+        let looks = matches!(
+            act,
+            Act::TryAgain
+                | Act::CloseError
+                | Act::Tv
+                | Act::Play
+                | Act::CloseSheet
+                | Act::Sheet(_)
+                | Act::Leaf(_)
+                | Act::Characters
+                | Act::About(_)
+                | Act::Peek
+                | Act::Show
+                | Act::CloseCard
+                | Act::ToSleep
+                | Act::Setup(_)
+        );
+        match act {
+            Act::Main if self.over == Over::Nothing && self.setup.is_none() => Act::TryAgain,
+            Act::Undo if self.setup.is_none() => Act::CloseError,
+            act if looks => act,
+            act => {
+                if self.setup.is_none() && self.rewind.is_none() {
+                    self.act(Act::CloseError, cx);
+                }
+                act
+            }
+        }
+    }
+
     fn on_sheet(
         &mut self,
         game: &GameStateBase,
@@ -792,12 +921,9 @@ impl Game {
                     self.send("Undo", requests, Then::Restore(Box::new(before)), cx);
                 }
             }
-            None if game.version > 1 => {
-                let back = Request::new("/game/undo", json!({}));
-                self.send("Undo", vec![back], Then::Place(Place::Step), cx);
-            }
-            None => {}
+            None => self.undo_last(cx),
         }
+        self.follow_story(cx);
     }
 
     fn main(&mut self, state: &GameStateResponse, cx: &mut Context<App>) {
@@ -817,7 +943,7 @@ impl Game {
         if turn.is_stuck() {
             return;
         }
-        if turn.next_face(&self.current_draft(game)).is_some() {
+        if !turn.waiting && turn.next_face(&self.current_draft(game)).is_some() {
             self.act(Act::Show, cx);
         } else {
             self.finish(game, cx);
@@ -861,17 +987,16 @@ impl Game {
             requests.push(Request::new("/game/night/shown", body));
             self.change_draft(|d| d.recorded = Some(shown));
         }
+        // The new Imp is told before anything else.
+        let telling = self.new_imp().filter(|_| step.step.name == "Imp");
+        let then = match telling.filter(|_| !self.told_new_imp()) {
+            Some(new_imp) => Then::Place(new_imp),
+            None => then,
+        };
         if requests.is_empty() {
             self.past.pop();
             return self.follow_up(then, cx);
         }
-        let then = match (then, turn.heir, step.wake.first()) {
-            (Then::Next(_), Some(new), Some(old)) => {
-                let old = old.clone();
-                Then::Place(Place::NewImp { old, new })
-            }
-            (then, ..) => then,
-        };
         self.send("That", requests, then, cx);
     }
 
@@ -891,6 +1016,9 @@ impl Game {
             return Vec::new();
         }
         let turn = Turn::new(game, step, &draft);
+        if turn.lacks_heir() {
+            return Vec::new();
+        }
         let mut requests = Vec::new();
         for (name, dies) in &turn.victims {
             if *dies {

@@ -10,9 +10,10 @@ use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::GameStateBase;
 use deaths_door::scripts::get_script_by_name;
 use deaths_door::status_effect::PlayerId;
+use serde::{Deserialize, Serialize};
 
 /// What the storyteller has done at a step and the server doesn't hold.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     /// Picks that aren't reminders.
     pub picks: Vec<PlayerId>,
@@ -36,11 +37,13 @@ pub struct Draft {
     pub recorded: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
     Number(u32),
     YesNo(bool),
     Character(String),
+    /// "No Outsiders are in play", when there are some.
+    NoneInPlay,
 }
 
 /// How a step's picks are kept.
@@ -110,7 +113,7 @@ pub struct Choice {
     pub on: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Part {
     Text {
         text: String,
@@ -136,7 +139,7 @@ pub struct Instead {
 }
 
 /// What a player is shown.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Face {
     Card(Vec<Part>),
     /// The whole circle, for the Spy.
@@ -186,6 +189,8 @@ pub struct Turn {
     pub edit: Option<Edit>,
     /// The character on the card.
     pub character: Option<String>,
+    /// The type it has to be, where the step says so.
+    pub kind: Option<CharacterType>,
     /// What happened, for the journal.
     pub record: Option<String>,
     /// Something is still to be chosen.
@@ -412,9 +417,10 @@ fn attack(
     }
 }
 
-/// Minions who can take over from an Imp who chose themselves. A sober Scarlet
-/// Woman comes first with five or more players alive.
-fn heirs(game: &GameStateBase) -> Vec<String> {
+/// Minions who can take over from an Imp who died, and whether they chose
+/// themselves. A sober Scarlet Woman comes first with five or more players
+/// alive.
+fn heirs(game: &GameStateBase, chosen: bool) -> Vec<String> {
     let minions = || {
         let players = game.players.iter();
         players.filter(|p| p.is_alive && p.character.category == CharacterType::Minion)
@@ -426,6 +432,7 @@ fn heirs(game: &GameStateBase) -> Vec<String> {
     });
     match scarlet {
         Some(player) => vec![player.name.clone()],
+        None if !chosen => Vec::new(),
         None => minions().map(|p| p.name.clone()).collect(),
     }
 }
@@ -584,6 +591,12 @@ fn who_can(
     }
 }
 
+/// Whether they may choose nobody, and that is the end of it.
+fn may_decline(step: &NightStepOut) -> bool {
+    let may = ["Assassin", "Gossip", "Po", "Professor", "Seamstress"];
+    may.contains(&step.step.name.as_str())
+}
+
 fn pick_label(step: &NightStepOut) -> &'static str {
     match step.step.name.as_str() {
         "Poisoner" => "Poisoned tonight and tomorrow",
@@ -647,7 +660,8 @@ impl Turn {
                 _ => "one player, or three,",
             };
             let text = if picked.is_empty() {
-                format!("Tap {how_many} in the circle")
+                let if_any = if may_decline(step) { ", or nobody" } else { "" };
+                format!("Tap {how_many}{if_any}")
             } else {
                 list(&picked)
             };
@@ -655,7 +669,9 @@ impl Turn {
             if !draft.done {
                 turn.barred = barred(game, step, wake, &picked);
             }
-            turn.waiting = picked.len() < least;
+            // Choosing nobody is an answer for those who may.
+            let declined = picked.is_empty() && may_decline(step);
+            turn.waiting = picked.len() < least && !declined;
         }
         let before = match picks {
             Picks::Handover(reminder) if !draft.done => marked(game, step, reminder),
@@ -699,7 +715,12 @@ impl Turn {
             _ => {}
         }
         turn.set_up(game, step, holder, &picked, draft);
-        for (i, card) in step.cards.iter().enumerate() {
+        // The new Imp has a screen of their own; this one is still the old Imp's.
+        let theirs = |card: &&NightCard| {
+            let new = matches!(card.truth, CardContent::NewCharacter { .. });
+            !new || draft.by.as_ref().is_none_or(|by| card.show_to.contains(by))
+        };
+        for (i, card) in step.cards.iter().filter(theirs).enumerate() {
             // Only the first card's answer can be changed.
             let draft = if i == 0 { draft } else { &Draft::default() };
             turn.add_card(game, step, card, &picked, draft);
@@ -707,7 +728,13 @@ impl Turn {
 
         if let Some(player) = holder.filter(|p| !p.impairments.is_empty()) {
             let learns = !turn.choices.is_empty() || turn.edit == Some(Edit::Character);
-            let and = if learns { " and give any answer" } else { "" };
+            let mut cards = step.cards.iter();
+            let vortox = cards.any(|card| card.honesty == Honesty::MustBeFalse);
+            let and = match (learns, vortox) {
+                (true, true) => ", but their answer still has to be false",
+                (true, false) => " and give any answer",
+                _ => "",
+            };
             turn.warning = Some(format!(
                 "{}. This ability malfunctions, so act as normal{and}.",
                 impaired(player)
@@ -715,11 +742,14 @@ impl Turn {
             // Said once is enough.
             turn.leeway = None;
         }
-        if let Some(missing) = &step.missing {
+        turn.deny_outsiders(step, holder, draft);
+        let denied = turn.choices.iter().any(|c| c.on) && step.cards.is_empty();
+        if let Some(missing) = step.missing.as_ref().filter(|_| !denied) {
             turn.waiting = true;
             // The marks and the picks already ask for what they need.
             let asked = turn.marks.iter().any(|m| m.on.is_none()) || picks.count() > 0;
-            if !asked && turn.edit != Some(Edit::Bluffs) {
+            let bluffs = turn.edit == Some(Edit::Bluffs) && game.demon_bluffs.len() < 3;
+            if !asked && !bluffs {
                 turn.warning = Some(polish(missing) + ".");
             }
         }
@@ -737,6 +767,11 @@ impl Turn {
         }
     }
 
+    /// The Imp dies, and nobody was chosen to take over yet.
+    pub fn lacks_heir(&self) -> bool {
+        self.heir.is_none() && !self.heirs.is_empty()
+    }
+
     /// Whether moving on now would leave out what the choice itself calls for.
     pub fn is_stuck(&self) -> bool {
         self.instead.as_ref().is_some_and(|i| i.on.is_none())
@@ -750,7 +785,7 @@ impl Turn {
             sub: "Now the Imp".into(),
             role: Some("Imp".into()),
             wake: vec![new.into()],
-            ask: format!("{old} chose themselves, so {new} is the Imp. Wake {new} and show them."),
+            ask: format!("Put {old} to sleep. {new} is the Imp now, so wake {new} and show them."),
             faces: imp.map(now_the).into_iter().collect(),
             must_show: true,
             ..Self::default()
@@ -768,9 +803,12 @@ impl Turn {
         );
         Self {
             title: "Dawn".into(),
-            sub: "Ready to wake the town".into(),
+            sub: match unfinished.is_empty() {
+                true => "Ready to wake the town".into(),
+                false => "Not everything is done".into(),
+            },
             warning: (!unfinished.is_empty())
-                .then(|| format!("Still to decide: {}.", list(unfinished))),
+                .then(|| format!("Still to do: {}.", list(unfinished))),
             ask: if unfinished.is_empty() {
                 "Wait a few seconds, then begin the day.".into()
             } else {
@@ -839,17 +877,59 @@ impl Turn {
             return;
         };
         if self.victims.contains(&(attacker.name.clone(), true)) {
-            self.heirs = heirs(game);
+            // Only choosing themselves lets any Minion take over.
+            let chosen = targets().any(|target| target.name == attacker.name);
+            self.heirs = heirs(game, chosen);
             self.heir = match (&draft.heir, self.heirs.as_slice()) {
                 (Some(heir), all) if all.contains(heir) => Some(heir.clone()),
                 (_, [only]) => Some(only.clone()),
                 _ => None,
             };
             self.waiting |= self.heir.is_none() && !self.heirs.is_empty();
-            if self.heirs.is_empty() {
+            if self.heirs.is_empty() && chosen {
                 self.effect = Some("No Minion is left to become the Imp.".into());
             }
         }
+    }
+
+    /// A Librarian who may be told anything can be told there are no Outsiders.
+    fn deny_outsiders(&mut self, step: &NightStepOut, holder: Option<&PlayerOut>, draft: &Draft) {
+        let lies = holder.is_some_and(|p| !p.impairments.is_empty());
+        if step.step.name != "Librarian" || !lies || !step.cards.is_empty() {
+            return;
+        }
+        let on = matches!(draft.answer, Some((_, Answer::NoneInPlay)));
+        self.choices = vec![Choice {
+            answer: Answer::NoneInPlay,
+            text: "No Outsiders".into(),
+            note: "Instead of two players",
+            on,
+        }];
+        if on {
+            for mark in &mut self.marks {
+                mark.active = false;
+            }
+            self.waiting = false;
+            self.none_in_play(CharacterType::Outsider);
+            self.truth = Some("There are Outsiders in play.".into());
+        }
+    }
+
+    fn none_in_play(&mut self, category: CharacterType) {
+        let none = match category {
+            CharacterType::Townsfolk => "Townsfolk",
+            CharacterType::Outsider => "Outsiders",
+            CharacterType::Minion => "Minions",
+            CharacterType::Demon => "Demons",
+            CharacterType::Traveler => "Travellers",
+        };
+        self.must_show = true;
+        self.record = Some(format!("no {none}"));
+        self.truth = Some(format!("No {none} are in play."));
+        self.faces.push(Face::Card(vec![
+            text(format!("No {none}"), 200., true, 0.),
+            text("are in play", 96., false, 10.),
+        ]));
     }
 
     /// The reminders that decide what is shown, such as the red herring.
@@ -949,7 +1029,8 @@ impl Turn {
                     .max()
                     .unwrap_or(2);
                 self.truth = Some(format!("True answer: {value}.{}", neighbours(game, step)));
-                self.number(*value, most, given, card.honesty, heading(84.));
+                let allowed = Some(can_show.as_slice());
+                self.number(*value, most, allowed, given, card.honesty, heading(84.));
             }
             CardContent::YesNo { value } => {
                 self.truth = Some(format!("True answer: {}.", yes_no(*value).to_lowercase()));
@@ -984,19 +1065,44 @@ impl Turn {
                 self.yes_no(truth.is_some(), given, card.honesty, allowed, picked);
             }
             CardContent::OneOfPlayers {
-                character: Some(character),
+                character: truth,
                 players,
                 add_players: 0,
             } => {
-                let told = self.told(game, character, given, card.honesty);
                 let who = players.join(" or ");
-                self.truth = Some(match told.name == character.name {
-                    true => format!("One of them is the {}.", character.name),
-                    false => format!(
-                        "True card: {}. This one says {}.",
-                        character.name, told.name
-                    ),
-                });
+                self.kind = match step.step.name.as_str() {
+                    "Washerwoman" => Some(CharacterType::Townsfolk),
+                    "Librarian" => Some(CharacterType::Outsider),
+                    "Investigator" => Some(CharacterType::Minion),
+                    _ => None,
+                };
+                let told = match (truth, given) {
+                    (Some(truth), given) => {
+                        let told = self.told(game, truth, given, card.honesty);
+                        self.truth = Some(match told.name == truth.name {
+                            true => format!("One of them is the {}.", truth.name),
+                            false => {
+                                format!("True card: {}. This one says {}.", truth.name, told.name)
+                            }
+                        });
+                        Some(told)
+                    }
+                    // Neither of them is one, so any will do.
+                    (None, Some(Answer::Character(name))) => {
+                        self.truth = Some(format!("Neither is. This one says {name}."));
+                        self.character = Some(name.clone());
+                        character(game, &name)
+                    }
+                    (None, _) => None,
+                };
+                let Some(told) = told else {
+                    self.chosen = Some(("On the card".into(), list(players)));
+                    self.truth = Some("Neither is one, so choose what the card says.".into());
+                    self.must_show = true;
+                    self.edit = Some(Edit::Character);
+                    self.waiting = true;
+                    return;
+                };
                 self.chosen = Some(("On the card".into(), list(players)));
                 self.record = Some(format!("{who} as the {}", told.name));
                 self.must_show = true;
@@ -1013,22 +1119,7 @@ impl Turn {
                     list(players)
                 ));
             }
-            CardContent::NoneInPlay { category } => {
-                let none = match category {
-                    CharacterType::Townsfolk => "Townsfolk",
-                    CharacterType::Outsider => "Outsiders",
-                    CharacterType::Minion => "Minions",
-                    CharacterType::Demon => "Demons",
-                    CharacterType::Traveler => "Travellers",
-                };
-                self.must_show = true;
-                self.record = Some(format!("no {none}"));
-                self.truth = Some(format!("No {none} are in play."));
-                self.faces.push(Face::Card(vec![
-                    text(format!("No {none}"), 200., true, 0.),
-                    text("are in play", 96., false, 10.),
-                ]));
-            }
+            CardContent::NoneInPlay { category } => self.none_in_play(*category),
             CardContent::PlayerCharacters { entries } => {
                 self.must_show = true;
                 if let [only] = entries.as_slice() {
@@ -1164,7 +1255,8 @@ impl Turn {
                             _ => " Both wake.".into(),
                         };
                         self.truth = Some(format!("True answer: {}.{who}", woke.len()));
-                        self.number(woke.len() as u32, 2, given, card.honesty, heading(84.));
+                        let woke = woke.len() as u32;
+                        self.number(woke, 2, None, given, card.honesty, heading(84.));
                         let told = self.record.take().unwrap_or_default();
                         self.record = Some(format!("{told} for {}", list(picked)));
                     }
@@ -1198,6 +1290,7 @@ impl Turn {
                     Answer::Number(n) => n.to_string(),
                     Answer::YesNo(yes) => yes_no(*yes).into(),
                     Answer::Character(name) => name.clone(),
+                    Answer::NoneInPlay => "None".into(),
                 },
                 note: if answer == *truth { "True" } else { "False" },
                 on: answer == told,
@@ -1240,14 +1333,35 @@ impl Turn {
         &mut self,
         truth: u32,
         most: u32,
+        allowed: Option<&[u32]>,
         given: Option<Answer>,
         honesty: Honesty,
         heading: Part,
     ) {
         let values = (0..=most).map(Answer::Number).collect();
         let liable = honesty == Honesty::MustBeFalse;
+        // The first false answer may give itself away, such as no steps at all
+        // between the Demon and a Minion.
+        let allowed = allowed.unwrap_or_default();
+        let given = given.or(match (liable, allowed) {
+            (true, [first, ..]) => Some(Answer::Number(*first)),
+            _ => None,
+        });
         let told = self.offer(values, &Answer::Number(truth), given, liable, honesty);
         let Answer::Number(told) = told else { return };
+        // Someone may count as something else, which explains some answers only.
+        let some = !allowed.is_empty() && allowed.len() <= most as usize;
+        if honesty == Honesty::MayBeFalse && some {
+            for choice in &mut self.choices {
+                let explained = |n| allowed.contains(&n) && n != truth;
+                if matches!(choice.answer, Answer::Number(n) if explained(n)) {
+                    choice.note = "Allowed";
+                }
+            }
+            if !allowed.contains(&told) {
+                self.warning = Some(format!("Nothing in play explains {told}."));
+            }
+        }
         let words = [
             "none", "one", "two", "three", "four", "five", "six", "seven",
         ];
@@ -1358,8 +1472,11 @@ impl Turn {
 
 /// What an answer was given to, so a change of facts drops it.
 pub fn basis(step: &NightStepOut, picked: &[&str]) -> Option<String> {
-    let card = step.cards.first()?;
-    Some(format!("{:?} {:?} {picked:?}", card.truth, card.honesty))
+    match step.cards.first() {
+        Some(card) => Some(format!("{:?} {:?} {picked:?}", card.truth, card.honesty)),
+        // They can still be told that there are no Outsiders.
+        None => (step.step.name == "Librarian").then(String::new),
+    }
 }
 
 fn neighbours(game: &GameStateBase, step: &NightStepOut) -> String {

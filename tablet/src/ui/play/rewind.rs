@@ -31,9 +31,11 @@ impl Game {
         }
     }
 
-    /// Read the story again if it is on the screen and something has happened.
+    /// Read the story again if it is on the screen, or all there is to undo,
+    /// and something has happened.
     pub(super) fn follow_story(&mut self, cx: &mut Context<App>) {
-        let wanted = self.rewind.is_some() || matches!(self.over, Over::Sheet(_));
+        let shown = self.rewind.is_some() || matches!(self.over, Over::Sheet(_));
+        let wanted = shown || (self.past.is_empty() && self.setup.is_none());
         let Some(state) = self.state.as_ref().filter(|_| wanted) else {
             return;
         };
@@ -80,7 +82,7 @@ impl Game {
     }
 
     /// The story, unless the game has moved on from it.
-    fn current_story(&self) -> Option<Rc<Story>> {
+    pub(super) fn current_story(&self) -> Option<Rc<Story>> {
         let game = &self.state.as_ref()?.base;
         let story = self.story.as_ref()?;
         (story.game == game.game_id && story.version == game.version).then(|| story.clone())

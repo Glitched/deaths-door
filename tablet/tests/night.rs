@@ -520,3 +520,121 @@ fn bluffs_are_characters_somebody_could_claim_to_be() {
         assert!(!bluffs.contains(&out), "{out}");
     }
 }
+
+#[test]
+fn a_recluse_can_be_shown_as_any_minion() {
+    let players = [
+        ("Inv", "Investigator"),
+        ("Rex", "Recluse"),
+        ("Cho", "Chef"),
+        ("Pam", "Poisoner"),
+        ("Ivy", "Imp"),
+    ];
+    let table = Table::new("recluse", "trouble_brewing", &players, true);
+    table.mark("Rex", "Investigator's Minion", "Inv");
+    table.mark("Cho", "Investigator's Wrong", "Inv");
+    let game = table.game();
+    let investigator = step(&game, "Investigator");
+    let turn = Turn::new(&game, investigator, &Draft::default());
+    assert!(
+        turn.waiting && turn.faces.is_empty(),
+        "which one is up to you"
+    );
+    assert_eq!(turn.edit, Some(Edit::Character));
+    let draft = Draft {
+        answer: Some((
+            basis(investigator, &[]).unwrap(),
+            Answer::Character("Baron".into()),
+        )),
+        ..Draft::default()
+    };
+    let turn = Turn::new(&game, investigator, &draft);
+    assert!(!turn.waiting && turn.next_face(&draft).is_some());
+    assert_eq!(turn.record.as_deref(), Some("Rex or Cho as the Baron"));
+}
+
+#[test]
+fn a_poisoned_librarian_can_be_told_there_are_no_outsiders() {
+    let players = [
+        ("Bo", "Librarian"),
+        ("Flo", "Saint"),
+        ("Pam", "Poisoner"),
+        ("Ivy", "Imp"),
+    ];
+    let table = Table::new("no-outsiders-lie", "trouble_brewing", &players, true);
+    let sober = Turn::new(
+        &table.game(),
+        step(&table.game(), "Librarian"),
+        &Draft::default(),
+    );
+    assert!(sober.choices.is_empty() && sober.waiting);
+    table.mark("Bo", "Poisoned", "Pam");
+    let game = table.game();
+    let librarian = step(&game, "Librarian");
+    let turn = Turn::new(&game, librarian, &Draft::default());
+    assert!(turn.waiting && turn.choices.iter().all(|c| !c.on));
+    let draft = Draft {
+        answer: Some((basis(librarian, &[]).unwrap(), Answer::NoneInPlay)),
+        ..Draft::default()
+    };
+    let turn = Turn::new(&game, librarian, &draft);
+    assert!(!turn.waiting && turn.next_face(&draft).is_some());
+}
+
+#[test]
+fn numbers_say_whether_anything_explains_them() {
+    let players = [
+        ("Cho", "Chef"),
+        ("Ivy", "Imp"),
+        ("Rex", "Recluse"),
+        ("Mo", "Monk"),
+        ("Sam", "Soldier"),
+    ];
+    let table = Table::new("explained", "trouble_brewing", &players, true);
+    let game = table.game();
+    let chef = step(&game, "Chef");
+    let notes = |turn: &Turn| turn.choices.iter().map(|c| c.note).collect::<Vec<_>>();
+    let turn = Turn::new(&game, chef, &Draft::default());
+    assert_eq!(notes(&turn), ["True", "Allowed", "False"]);
+    let draft = Draft {
+        answer: Some((basis(chef, &[]).unwrap(), Answer::Number(2))),
+        ..Draft::default()
+    };
+    assert!(Turn::new(&game, chef, &draft).warning.is_some());
+}
+
+#[test]
+fn a_vortox_never_gives_itself_away() {
+    let players = [
+        ("Clo", "Clockmaker"),
+        ("Dee", "Dreamer"),
+        ("Vic", "Vortox"),
+        ("Sea", "Seamstress"),
+        ("Wit", "Witch"),
+    ];
+    let table = Table::new("vortox-lie", "sects_and_violets", &players, true);
+    table.mark("Clo", "Poisoned", "Vic");
+    let game = table.game();
+    let turn = Turn::new(&game, step(&game, "Clockmaker"), &Draft::default());
+    assert_ne!(told(&turn), "0", "a Minion is always some steps away");
+    assert!(turn.warning.unwrap().contains("has to be false"));
+}
+
+#[test]
+fn only_an_imp_who_chose_themselves_is_followed_by_any_minion() {
+    let players = [
+        ("Ivy", "Imp"),
+        ("May", "Mayor"),
+        ("Pam", "Poisoner"),
+        ("Cho", "Chef"),
+        ("Mo", "Monk"),
+    ];
+    let table = Table::new("mayor-imp", "trouble_brewing", &players, false);
+    let game = table.game();
+    let mut draft = choosing(&game, &["May"]);
+    draft.dies = vec![("May".into(), false)];
+    draft.instead = game.players.iter().find(|p| p.name == "Ivy").map(|p| p.id);
+    let turn = Turn::new(&game, step(&game, "Imp"), &draft);
+    assert!(turn.victims.contains(&("Ivy".to_string(), true)));
+    assert!(turn.heirs.is_empty() && !turn.waiting);
+}

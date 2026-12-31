@@ -92,6 +92,8 @@ pub enum Act {
     Dawn,
     Seat(PlayerId),
     Answer(Answer),
+    /// The screen that tells a Minion they are the Imp now.
+    GoToNewImp,
     Dies(String, bool),
     Heir(String),
     Mark(String),
@@ -334,6 +336,7 @@ impl App {
             act => {
                 if let Some(game) = self.game_mut() {
                     game.act(act, cx);
+                    game.keep_night();
                 }
             }
         }

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use deaths_door::character::CharacterOut;
 use deaths_door::game_state::Phase;
 use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::GameStateBase;
@@ -274,13 +275,11 @@ impl App {
                 act: Act::Go(name.clone()),
                 now: here,
             });
-            if name == "Imp"
-                && let Place::NewImp { .. } = play.place
-            {
+            if name == "Imp" && play.new_imp().is_some() {
                 stops.push(Stop {
                     text: "New Imp".into(),
-                    act: Act::Main,
-                    now: true,
+                    act: Act::GoToNewImp,
+                    now: matches!(play.place, Place::NewImp { .. }),
                 });
             }
         }
@@ -318,11 +317,7 @@ impl App {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if act != Act::Main {
-                        app.act(act.clone(), cx);
-                    }
-                }))
+                .on_click(cx.listener(move |app, _, _, cx| app.act(act.clone(), cx)))
                 .child(line(stop.text, if stop.now { 26. } else { 19. }, color))
                 .children(stop.now.then(|| {
                     marks::underline(RED)
@@ -582,6 +577,7 @@ impl App {
                 .child(label(
                     match (editing.is_some(), turn.faces.is_empty()) {
                         (true, _) => "Close",
+                        (false, true) if edit == Edit::Character => "Choose the character",
                         (false, true) => "Choose three bluffs",
                         _ => "Change",
                     },
@@ -667,6 +663,16 @@ impl App {
                 _ => format!("Next: {name}"),
             }
         });
+        let next = match play.new_imp() {
+            Some(Place::NewImp { new, .. })
+                if game.current_night_step == "Imp"
+                    && play.place == Place::Step
+                    && !play.told_new_imp() =>
+            {
+                Some(format!("Next: {new}, the new Imp"))
+            }
+            _ => next,
+        };
         let show = turn.next_face(draft).is_some();
         let (text, note) = if dawn {
             (format!("Begin day {}", game.day_number + 1), None)
@@ -742,8 +748,10 @@ impl App {
             text: 17.,
         };
         let choices = turn::characters(game, edit);
+        let fits = |c: &&CharacterOut| turn.kind.is_none_or(|kind| c.category == kind);
         let choices: Vec<Div> = choices
             .iter()
+            .filter(fits)
             .map(|character| {
                 let on = on.contains(&character.name);
                 let act = Act::Pick(character.name.clone());

@@ -2217,3 +2217,97 @@ pub fn sheets(r: &mut Rig) {
         r.shot(&format!("t3{tag}-about"));
     }
 }
+
+/// Moving about in a night, closing the app in the middle of it, and undoing.
+pub fn flow(r: &mut Rig, port: u16) {
+    let town = [
+        ("Ivy", "Imp"),
+        ("Pam", "Poisoner"),
+        ("Rav", "Ravenkeeper"),
+        ("Erin", "Empath"),
+        ("Fae", "Fortune Teller"),
+        ("Cho", "Chef"),
+        ("Mo", "Monk"),
+        ("Sam", "Soldier"),
+    ];
+    r.play();
+    r.game("trouble_brewing", &town);
+    r.act(Act::Play);
+    let dealt = r.version();
+    r.post("/game/day/begin", json!({}));
+    r.post("/game/night/begin", json!({}));
+    r.draw(12);
+
+    // Going on by the row at the top still kills.
+    r.go("Imp");
+    r.pick("Rav");
+    r.go("Empath");
+    assert!(!r.alive("Rav"), "the attack happened on the way");
+    assert_eq!(r.step(), "Empath");
+    r.go("Imp");
+    assert_eq!(r.step(), "Imp", "going back does nothing else");
+    r.go("Ravenkeeper");
+    r.act(Act::Dawn);
+    r.shot("f1-dawn-unfinished");
+
+    // Closed and opened again, the night knows what was done.
+    let port = port + 100;
+    *r = Rig::again("flow", port).unwrap();
+    r.play();
+    r.act(Act::Play);
+    r.go("Imp");
+    r.shot("f2-imp-after-restart");
+    r.pick("Sam");
+    r.act(Act::Dawn);
+    assert!(r.alive("Sam"), "one kill is enough");
+
+    // Undo takes back what happened, and stops at the deal.
+    for _ in 0..30 {
+        r.act(Act::Undo);
+    }
+    assert!(r.version() >= dealt, "the deal stands");
+    assert!(r.alive("Rav"));
+    r.shot("f3-undone");
+}
+
+/// An Imp who passes it on, and a Minion who has to hear of it.
+pub fn starpass(r: &mut Rig) {
+    let town = [
+        ("Ivy", "Imp"),
+        ("Pam", "Poisoner"),
+        ("Bo", "Baron"),
+        ("Erin", "Empath"),
+        ("Cho", "Chef"),
+        ("Mo", "Monk"),
+    ];
+    r.play();
+    r.game("trouble_brewing", &town);
+    r.act(Act::Play);
+    r.post("/game/day/begin", json!({}));
+    r.post("/game/night/begin", json!({}));
+    r.draw(12);
+    r.go("Imp");
+    r.pick("Ivy");
+    r.go("Empath");
+    assert!(r.alive("Ivy"), "nobody was chosen to take over");
+    r.act(Act::Dawn);
+    r.shot("p1-dawn-without-heir");
+    r.go("Imp");
+    r.act(Act::Heir("Pam".into()));
+    r.act(Act::Dawn);
+    assert_eq!(r.role("Pam"), "Imp");
+    r.shot("p2-new-imp");
+    r.act(Act::Back);
+    r.shot("p3-old-imp");
+    r.act(Act::Dawn);
+    r.shot("p4-new-imp-again");
+    r.go("Empath");
+    r.act(Act::Dawn);
+    r.shot("p5-dawn-untold");
+    r.act(Act::GoToNewImp);
+    r.main();
+    r.act(Act::CloseCard);
+    r.act(Act::ToSleep);
+    r.act(Act::Dawn);
+    r.shot("p6-dawn-told");
+}
