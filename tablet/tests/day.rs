@@ -3,10 +3,11 @@
 mod common;
 
 use common::Table;
-use deaths_door::game_state::NominationOutcome;
+use deaths_door::game_state::{ExecutionResult, NominationOutcome};
 use deaths_door_tablet::ui::today::{
-    Choice, Count, Page, Today, View, advice, fates, notes, order, read_aloud, shot_kills,
-    spends_virgin, standing_note, takes_over, virgin_strikes, was_needed,
+    Choice, Count, Page, Today, View, advice, by_the_rules, consequences, fates, minstrel_plays,
+    notes, order, read_aloud, shot_kills, spends_fool, spends_virgin, standing_note, takes_over,
+    virgin_strikes, was_needed, witch_strikes,
 };
 use serde_json::json;
 
@@ -273,9 +274,91 @@ fn the_morning_notes_leave_out_what_no_longer_counts() {
             .collect()
     };
     let told = names(notes(&game));
-    assert_eq!(told[0], "Maya: Stays poisoned until dusk.");
-    assert_eq!(told[1], "Aisha: May only vote if Maya votes.");
+    assert_eq!(told[0], "Maya: Poisoned until dusk.");
+    assert_eq!(told[1], "Aisha: Butler. May only vote if Maya votes.");
     assert!(told[2].starts_with("Diego: Virgin, not nominated yet."));
     table.mark("Diego", "No Ability", "Diego");
     assert_eq!(notes(&table.game()).len(), 2);
+}
+
+#[test]
+fn a_reminder_from_a_poisoned_witch_does_nothing() {
+    let town = [
+        ("Wes", "Witch"),
+        ("Vic", "Vortox"),
+        ("Oz", "Oracle"),
+        ("Sid", "Sage"),
+        ("Kim", "Klutz"),
+    ];
+    let table = Table::new("witch", "sects_and_violets", &town, true);
+    table.mark("Oz", "Cursed", "Wes");
+    table.post("/game/day/begin", json!({}));
+    assert!(witch_strikes(&table.game(), "Oz"));
+    assert!(!witch_strikes(&table.game(), "Sid"));
+    let told = notes(&table.game())
+        .iter()
+        .map(|(p, note)| format!("{}: {note}", p.name))
+        .collect::<Vec<_>>();
+    assert!(told.contains(&"Oz: Cursed. Dies on nominating anyone today.".to_string()));
+
+    // The curse is gone with three left, and does nothing from a drunk Witch.
+    table.mark("Wes", "Poisoned", "Vic");
+    assert!(!witch_strikes(&table.game(), "Oz"));
+    let healthy = json!({ "name": "Wes", "status_effect": "Poisoned" });
+    table.post("/players/remove_status_effect", healthy);
+    for name in ["Sid", "Kim"] {
+        let dead = json!({ "name": name, "is_alive": false });
+        table.post("/players/set_alive", dead);
+    }
+    assert!(!witch_strikes(&table.game(), "Oz"));
+    let game = table.game();
+    let klutz = notes(&game).into_iter().find(|(p, _)| p.name == "Kim");
+    assert!(klutz.unwrap().1.starts_with("Klutz. Now chooses"));
+}
+
+#[test]
+fn an_execution_follows_the_reminders() {
+    let town = [
+        ("Ann", "Devil's Advocate"),
+        ("Zed", "Zombuul"),
+        ("Fay", "Fool"),
+        ("Min", "Minstrel"),
+        ("Gil", "Gambler"),
+        ("Pat", "Pacifist"),
+    ];
+    let table = Table::new("rules", "bad_moon_rising", &town, true);
+    table.mark("Gil", "Survives Execution", "Ann");
+    table.post("/game/day/begin", json!({}));
+    let game = table.game();
+    let result = |name: &str| by_the_rules(&game, name).0;
+    assert_eq!(result("Gil"), ExecutionResult::Survived);
+    assert_eq!(result("Fay"), ExecutionResult::Survived);
+    assert_eq!(result("Zed"), ExecutionResult::AppearsDead);
+    assert_eq!(result("Ann"), ExecutionResult::Died);
+    assert!(spends_fool(&game, "Fay") && !spends_fool(&game, "Gil"));
+    assert_eq!(minstrel_plays(&game, "Ann"), Some("Min"));
+    assert_eq!(minstrel_plays(&game, "Pat"), None);
+    let pat = consequences(&game, "Min");
+    assert_eq!(
+        pat,
+        ["Min dies.", "Pat is the Pacifist, so they might survive."]
+    );
+
+    table.mark("Fay", "No Ability", "Fay");
+    table.mark("Ann", "Poisoned", "Zed");
+    let game = table.game();
+    assert_eq!(by_the_rules(&game, "Fay").0, ExecutionResult::Died);
+    assert_eq!(by_the_rules(&game, "Gil").0, ExecutionResult::Died);
+}
+
+#[test]
+fn dawn_says_who_is_alive_again() {
+    let table = morning("again");
+    let mut today = Today::morning(1);
+    today.back = vec!["Sam".into()];
+    let read = read_aloud(&table.game(), &today);
+    assert!(
+        read.contains("Sam is alive again. Eight of you are alive"),
+        "{read}"
+    );
 }

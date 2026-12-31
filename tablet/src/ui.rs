@@ -30,6 +30,7 @@ mod vote;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use deaths_door::alignment::Alignment;
 use deaths_door::game_state::{ExecutionResult, JudgeRuling};
 use deaths_door::routes::game::GameStateResponse;
 use deaths_door::status_effect::PlayerId;
@@ -136,7 +137,12 @@ pub enum Act {
     CancelVote,
     Judge(JudgeRuling),
     Choose(Choice),
-    Fate(ExecutionResult),
+    /// What the execution does, or whatever the rules say.
+    Fate(Option<ExecutionResult>),
+    /// Execute whoever is tapped next, nominated or not.
+    SomeoneElse,
+    /// Who has won, when the storyteller says so.
+    Wins(Alignment),
     Recount(String),
     CancelRecount,
     KeepPlaying,

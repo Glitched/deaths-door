@@ -35,6 +35,8 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("mayor", |r, _| mayor(r)),
     ("flow", |r, port| flow(r, port)),
     ("starpass", |r, _| starpass(r)),
+    ("witch", |r, _| witch(r)),
+    ("moon", |r, _| moon(r)),
     ("snv", |r, _| {
         edition(r, "sects_and_violets", SECTS_AND_VIOLETS, "s")
     }),

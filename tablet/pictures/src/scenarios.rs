@@ -856,6 +856,8 @@ pub fn day(r: &mut Rig) {
     r.tap(Act::Main);
     r.shot("d43-kept-playing");
     r.tap(Act::Undo);
+    assert!(r.shows(Act::KeepPlaying), "it offers to end the game again");
+    r.tap(Act::Undo);
     assert!(r.alive("Ben"));
     r.pick("Chloe");
     r.tap(Act::Shoot);
@@ -957,9 +959,9 @@ pub fn dusk(r: &mut Rig) {
     r.shot("e08-judged");
     r.tap(Act::Main);
     r.shot("e09-sundown");
-    r.tap(Act::Fate(
+    r.tap(Act::Fate(Some(
         deaths_door::game_state::ExecutionResult::Survived,
-    ));
+    )));
     r.draw(6);
     r.shot("e10-survives");
     r.tap(Act::Main);
@@ -2310,4 +2312,123 @@ pub fn starpass(r: &mut Rig) {
     r.act(Act::ToSleep);
     r.act(Act::Dawn);
     r.shot("p6-dawn-told");
+}
+
+/// A curse, a Fool, a Minion's death with a Minstrel, and a storyteller who
+/// ends the game.
+pub fn witch(r: &mut Rig) {
+    use deaths_door::alignment::Alignment;
+    use deaths_door_tablet::ui::today::View;
+    r.play();
+    let town = [
+        ("Wes", "Witch"),
+        ("Vic", "Vortox"),
+        ("Oz", "Oracle"),
+        ("Sid", "Sage"),
+        ("Kim", "Klutz"),
+        ("Mu", "Mutant"),
+        ("Jo", "Juggler"),
+    ];
+    r.game("sects_and_violets", &town);
+    r.act(Act::Play);
+    r.post(
+        "/players/add_status_effect",
+        json!({ "name": "Oz", "status_effect": "Cursed", "source": "Wes" }),
+    );
+    r.post("/game/day/begin", json!({}));
+    r.draw(8);
+    r.main();
+    r.tap(Act::Peek);
+    r.shot("u01-town-notes");
+    r.tap(Act::Peek);
+    r.main();
+    r.pick("Oz");
+    r.pick("Sid");
+    r.draw(9);
+    r.shot("u02-cursed");
+    let before = r.version();
+    r.tap(Act::Main);
+    assert!(!r.alive("Oz"), "the curse kills");
+    r.shot("u03-vote-goes-on");
+    r.tap(Act::Undo);
+    assert!(
+        r.alive("Oz") && r.version() == before,
+        "undo brings them back"
+    );
+    r.draw(9);
+    r.tap(Act::Main);
+    for name in ["Wes", "Vic", "Kim"] {
+        r.pick(name);
+    }
+    r.draw(9);
+    r.tap(Act::Main);
+    assert!(r.error().is_none(), "{:?}", r.error());
+    assert_eq!(r.block().map(|(name, _)| name), Some("Sid".into()));
+    r.act(Act::View(View::Sundown));
+    r.tap(Act::SomeoneElse);
+    r.shot("u04-someone");
+    r.pick("Mu");
+    r.tap(Act::Peek);
+    r.draw(9);
+    r.shot("u05-the-mutant");
+    r.tap(Act::Main);
+    assert!(!r.alive("Mu") && r.alive("Sid"));
+    r.shot("u06-executed");
+    r.tap(Act::View(View::Ending));
+    r.shot("u07-who-won");
+    r.key("escape");
+    r.tap(Act::View(View::Ending));
+    r.tap(Act::Wins(Alignment::Evil));
+    r.draw(9);
+    r.shot("u08-evil");
+    r.tap(Act::Main);
+    assert_eq!(r.base(|s| s.base.winner.clone()), Some(Alignment::Evil));
+}
+
+/// What saves people from execution, and what follows it.
+pub fn moon(r: &mut Rig) {
+    use deaths_door_tablet::ui::today::{Choice, View};
+    r.play();
+    let town = [
+        ("Ann", "Devil's Advocate"),
+        ("Zed", "Zombuul"),
+        ("Fay", "Fool"),
+        ("Min", "Minstrel"),
+        ("Gil", "Gambler"),
+        ("Pat", "Pacifist"),
+        ("Max", "Mastermind"),
+    ];
+    r.game("bad_moon_rising", &town);
+    r.act(Act::Play);
+    r.post("/game/day/begin", json!({}));
+    r.draw(8);
+    r.main();
+    let execute = |r: &mut Rig, name: &str| {
+        r.act(Act::View(View::Sundown));
+        r.tap(Act::SomeoneElse);
+        r.pick(name);
+        r.tap(Act::Peek);
+        r.draw(9);
+    };
+    execute(r, "Fay");
+    r.shot("v01-the-fool");
+    r.tap(Act::Main);
+    assert!(r.alive("Fay") && r.has("Fay", "No Ability"));
+    r.shot("v02-spared");
+    r.main();
+    r.post("/game/day/begin", json!({}));
+    r.draw(8);
+    r.main();
+    execute(r, "Ann");
+    r.shot("v03-a-minion");
+    r.tap(Act::Main);
+    assert!(!r.alive("Ann") && r.has("Min", "Everyone Is Drunk"));
+    r.main();
+    r.post("/game/day/begin", json!({}));
+    r.draw(8);
+    r.main();
+    execute(r, "Zed");
+    r.tap(Act::Choose(Choice::Nobody));
+    r.draw(9);
+    r.shot("v04-nobody");
 }

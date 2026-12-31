@@ -2888,3 +2888,109 @@ async fn history_says_which_day_or_night() {
         ]
     );
 }
+
+/// Who the server says has won, and why.
+async fn why(app: &Router) -> (Value, Value) {
+    let over = get_ok(app, "/game/state").await["game_over"].clone();
+    (over["winner"].clone(), over["why"].clone())
+}
+
+#[tokio::test]
+async fn a_nominator_may_die_while_hands_are_counted() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let start = json!({ "player_name": "Dan", "nominator": "Erin" });
+    post_ok(&app, "/game/vote/start", start).await;
+    let cursed = json!({ "name": "Erin", "is_alive": false });
+    post_ok(&app, "/players/set_alive", cursed).await;
+    let voters = json!({ "voters": ["Alice", "Bob", "Carol"] });
+    post_ok(&app, "/game/vote/confirm", voters).await;
+    let state = get_ok(&app, "/game/state").await;
+    assert_eq!(state["nominations_today"][0]["nominator"], "Erin");
+
+    // Once each, even so, and the dead can't start one.
+    let again = json!({ "player_name": "Finn", "nominator": "Erin" });
+    let (status, _) = post(&app, "/game/vote/start", again).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_dead_saint_and_a_poisoned_vortox_lose_nothing() {
+    let app = test_app();
+    a_day_of_seven(&app).await;
+    let dead = json!({ "name": "Carol", "is_alive": false });
+    post_ok(&app, "/players/set_alive", dead).await;
+    post_ok(&app, "/game/day/end?player=Carol", json!({})).await;
+    assert_eq!(why(&app).await.0, json!(null));
+
+    let app = test_app();
+    let town = [
+        ("Vic", "Vortox"),
+        ("Oz", "Oracle"),
+        ("Sid", "Sage"),
+        ("Kim", "Klutz"),
+    ];
+    script_game(&app, "sects_and_violets", &town).await;
+    let poisoned = json!({ "name": "Vic", "status_effect": "Poisoned" });
+    post_ok(&app, "/players/add_status_effect", poisoned).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/day/end?nobody=true", json!({})).await;
+    assert_eq!(why(&app).await.0, json!(null));
+}
+
+#[tokio::test]
+async fn an_evil_twin_keeps_good_from_winning() {
+    let town = [
+        ("Vic", "Vortox"),
+        ("Eve", "Evil Twin"),
+        ("Oz", "Oracle"),
+        ("Sid", "Sage"),
+        ("Kim", "Klutz"),
+    ];
+    let twin = json!({ "name": "Oz", "status_effect": "Twin", "source": "Eve" });
+    let app = test_app();
+    script_game(&app, "sects_and_violets", &town).await;
+    post_ok(&app, "/players/add_status_effect", twin.clone()).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/day/end?player=Vic", json!({})).await;
+    assert_eq!(why(&app).await.0, json!(null), "both twins live");
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/day/end?player=Eve", json!({})).await;
+    assert_eq!(why(&app).await.0, "good");
+
+    let app = test_app();
+    script_game(&app, "sects_and_violets", &town).await;
+    post_ok(&app, "/players/add_status_effect", twin).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/day/end?player=Oz", json!({})).await;
+    let twin = json!("The good twin was executed.");
+    assert_eq!(why(&app).await, (json!("evil"), twin));
+}
+
+#[tokio::test]
+async fn a_mastermind_adds_a_day() {
+    let town = [
+        ("Zoe", "Pukka"),
+        ("Max", "Mastermind"),
+        ("Gil", "Gambler"),
+        ("Fay", "Fool"),
+        ("Ida", "Innkeeper"),
+    ];
+    for (last, winner) in [
+        ("player=Gil", "evil"),
+        ("player=Max", "good"),
+        ("nobody=true", "good"),
+    ] {
+        let app = test_app();
+        script_game(&app, "bad_moon_rising", &town).await;
+        post_ok(&app, "/game/day/begin", json!({})).await;
+        post_ok(&app, "/game/day/end?player=Zoe", json!({})).await;
+        assert_eq!(why(&app).await.0, json!(null), "one more day");
+        post_ok(&app, "/game/night/begin", json!({})).await;
+        post_ok(&app, "/game/day/begin", json!({})).await;
+        assert_eq!(why(&app).await.0, json!(null));
+        post_ok(&app, &format!("/game/day/end?{last}"), json!({})).await;
+        assert_eq!(why(&app).await.0, winner, "{last}");
+    }
+}

@@ -6,7 +6,7 @@ use deaths_door::routes::game::HistoryResponse;
 use deaths_door::vote::VoteInProgress;
 use gpui::ClipboardItem;
 
-use super::super::today;
+use super::super::today::{self, Choice};
 use super::super::{ending, turn};
 use super::*;
 
@@ -48,7 +48,11 @@ impl Game {
         self.today = Today::default();
         if game.phase == Phase::Day {
             self.today = Today::morning(Uuid::new_v4().as_u128());
-            if !woke {
+            if woke {
+                let back = |p: &&PlayerOut| p.is_alive && self.buried.contains(&p.id);
+                let back = game.players.iter().filter(back);
+                self.today.back = back.map(|p| p.name.clone()).collect();
+            } else {
                 self.today.view = View::Town;
             }
         }
@@ -137,6 +141,8 @@ impl Game {
                     | Act::Leaf(_)
                     | Act::Become(_)
                     | Act::DeadVote
+                    | Act::Choose(_)
+                    | Act::Fate(_)
                     | Act::Undo
             );
         if here {
@@ -165,10 +171,15 @@ impl Game {
                 self.mark();
                 self.today.new_nomination();
             }
-            Act::View(view) => self.today.view = view,
+            Act::View(view) => {
+                self.today.view = view;
+                self.today.wins = None;
+            }
+            Act::Wins(winner) => self.today.wins = Some(winner),
             Act::Found(way) => self.today.way = way,
             Act::MoreWays => self.today.three_more(),
             Act::KeepPlaying if self.settled(now) => {
+                self.mark();
                 self.today.kept_playing = game.game_over.as_ref().map(|over| over.why.clone());
             }
 
@@ -189,7 +200,7 @@ impl Game {
                 self.today.by = None;
                 self.today.who = None;
             }
-            Act::HoldVote if self.settled(now) => self.start_vote(cx),
+            Act::HoldVote if self.settled(now) => self.start_vote(game, None, cx),
             Act::CancelVote => {
                 self.mark();
                 let cancel = Request::new("/game/vote/cancel", json!({}));
@@ -205,8 +216,9 @@ impl Game {
             Act::Choose(choice) => {
                 let (advice, _) = today::advice(game);
                 self.today.choice = (choice != advice).then_some(choice);
-                self.today.fate = ExecutionResult::Died;
+                self.today.fate = None;
             }
+            Act::SomeoneElse => self.today.view = View::Someone,
             Act::Fate(fate) => self.today.fate = fate,
             Act::Recount(name) => {
                 let mut nominations = game.nominations_today.iter();
@@ -276,6 +288,13 @@ impl Game {
             return self.post("Ending the game", "/game/end", end, cx);
         }
         match page {
+            Page::Ending => {
+                if let Some(winner) = self.today.wins {
+                    let end = json!({ "winner": winner });
+                    self.post("Ending the game", "/game/end", end, cx);
+                }
+            }
+            Page::Someone => {}
             Page::Dawn => match game.deaths_to_announce.first() {
                 Some(name) => {
                     self.mark();
@@ -306,7 +325,11 @@ impl Game {
                     let (by, who) = (by.clone(), who.clone());
                     self.execute(game, Some(&by), Some(&who), cx);
                 }
-                (_, Some(_)) => self.start_vote(cx),
+                (Some(by), Some(_)) if today::witch_strikes(game, by) => {
+                    let by = by.clone();
+                    self.start_vote(game, Some(&by), cx);
+                }
+                (_, Some(_)) => self.start_vote(game, None, cx),
                 _ => {}
             },
             Page::Count => self.confirm_vote(game, None, cx),
@@ -345,9 +368,10 @@ impl Game {
         let act = match (key, page) {
             ("backspace", Some(Page::Count)) => Act::Undo,
             ("space", Some(Page::Town)) => Act::TimerRun,
-            ("escape", Some(Page::Nominate | Page::Counted | Page::Sundown)) => {
+            ("escape", Some(Page::Nominate | Page::Counted | Page::Sundown | Page::Ending)) => {
                 Act::View(View::Town)
             }
+            ("escape", Some(Page::Someone)) => Act::View(View::Sundown),
             ("escape", Some(Page::Recount)) => Act::CancelRecount,
             ("enter" | "space" | "right", _) => Act::Main,
             ("left" | "backspace", None) => Act::Back,
@@ -381,6 +405,16 @@ impl Game {
         let name = &player.name;
         match self.today.page(state) {
             Page::Nominate => self.nominate(game, name),
+            Page::Someone => {
+                if today::can_be_executed(game, name) {
+                    let (advice, _) = today::advice(game);
+                    let choice = Choice::Player(name.clone());
+                    self.today.choice = (choice != advice).then_some(choice);
+                    self.today.fate = None;
+                    self.today.view = View::Sundown;
+                }
+            }
+            Page::Ending => {}
             Page::Count => {
                 if today::order(game, &self.today).contains(name) {
                     self.mark();
@@ -426,15 +460,21 @@ impl Game {
         }
     }
 
-    fn start_vote(&mut self, cx: &mut Context<App>) {
+    /// Open the vote. `cursed` dies for nominating, by the Witch.
+    fn start_vote(&mut self, game: &GameStateBase, cursed: Option<&str>, cx: &mut Context<App>) {
         let Some(who) = self.today.who.clone() else {
             return;
         };
         self.mark();
         self.today.voters.clear();
         let vote = json!({ "player_name": who, "nominator": self.today.by });
-        let start = Request::new("/game/vote/start", vote);
-        self.send("Starting the vote", vec![start], Then::Nothing, cx);
+        let mut requests = vec![Request::new("/game/vote/start", vote)];
+        if let Some(name) = cursed {
+            requests.extend(succeed(game, name));
+            let dead = json!({ "name": name, "is_alive": false });
+            requests.push(Request::new("/players/set_alive", dead));
+        }
+        self.send("Starting the vote", requests, Then::Nothing, cx);
     }
 
     /// Up if it was down, and down if it was up.
@@ -481,16 +521,22 @@ impl Game {
         cx: &mut Context<App>,
     ) {
         self.mark();
-        let fate = match virgin {
-            Some(_) => ExecutionResult::Died,
-            None => self.today.fate,
-        };
+        let rules = name.map(|name| today::by_the_rules(game, name).0);
+        let fate = self.today.fate.filter(|_| virgin.is_none());
+        let fate = fate.or(rules).unwrap_or(ExecutionResult::Died);
         let mut requests: Vec<Request> = virgin.map(spend).into_iter().collect();
         let end = Request::new("/game/day/end", json!({}));
         match name {
             Some(name) => {
-                if fate == ExecutionResult::Died {
-                    requests.extend(succeed(game, name));
+                match fate {
+                    ExecutionResult::Died => {
+                        requests.extend(succeed(game, name));
+                        requests.extend(today::minstrel_plays(game, name).map(play_minstrel));
+                    }
+                    ExecutionResult::Survived if today::spends_fool(game, name) => {
+                        requests.push(spend(name));
+                    }
+                    _ => {}
                 }
                 let result = match fate {
                     ExecutionResult::Died => "died",
@@ -594,6 +640,12 @@ impl Shot {
 fn spend(name: &str) -> Request {
     let used = json!({ "name": name, "status_effect": "No Ability", "source": name });
     Request::new("/players/add_status_effect", used)
+}
+
+/// Everyone but the Minstrel is drunk until dusk tomorrow.
+fn play_minstrel(name: &str) -> Request {
+    let drunk = json!({ "name": name, "status_effect": "Everyone Is Drunk", "source": name });
+    Request::new("/players/add_status_effect", drunk)
 }
 
 /// The Scarlet Woman becomes the Demon before the old one dies, so the game

@@ -71,6 +71,8 @@ impl App {
             (Some(by), Some(who)) => today::virgin_strikes(game, by, who),
             _ => false,
         };
+        let cursed = today.by.as_ref().filter(|_| today.who.is_some());
+        let cursed = cursed.is_some_and(|by| today::witch_strikes(game, by));
         let title = today.who.clone().or(today.by.clone());
         let title = title.unwrap_or_else(|| "Who?".into());
         let sub = nominated_by(&today);
@@ -109,6 +111,10 @@ impl App {
                 format!("{by} nominates {who}"),
                 format!("{by} dies for nominating {who}. There is no vote."),
             ),
+            (Some(by), Some(who)) if cursed => (
+                format!("{by} nominates {who}"),
+                format!("{by} dies for nominating. The vote on {who} still goes ahead."),
+            ),
             (by, Some(who)) => {
                 let first = today::order(game, &today).into_iter().next();
                 let first = first.unwrap_or_default();
@@ -144,6 +150,10 @@ impl App {
             (Some(by), Some(_)) if strikes => {
                 let hold = Some((Act::HoldVote, "Hold the vote instead"));
                 self.day_buttons(hold, format!("Execute {by}"), true, window, cx)
+            }
+            (Some(by), Some(_)) if cursed => {
+                let spare = Some((Act::HoldVote, "Vote, but nobody dies"));
+                self.day_buttons(spare, format!("{by} dies, then vote"), true, window, cx)
             }
             (_, Some(_)) => self.day_buttons(None, "Start the vote".into(), true, window, cx),
             _ => {
@@ -195,9 +205,20 @@ impl App {
         let middle = tally(count.votes, count.needed);
         let left = self.count_circle(layout, seats, title, middle, part, window);
 
+        // The town is watching, so not whose hand it is.
+        let shown = self.peeking();
         let warning = count.butler.as_ref().map(|(butler, master)| {
-            let text = format!("{butler} may only vote if {master} votes.");
-            prose(text, 23., WARNING)
+            let text = match shown {
+                true => format!("{butler} may only vote if {master} votes."),
+                false => "One of these hands shouldn’t be up.".into(),
+            };
+            let toggle = if shown { "Hide" } else { "Show whose" };
+            div()
+                .flex()
+                .items_center()
+                .gap(u(16.))
+                .child(prose(text, 23., WARNING).flex_1().min_w_0())
+                .child(self.small_button(Act::Peek, toggle))
         });
         let judge = (game.judge_available && !today.exile).then(|| {
             let rule = |ruling, text: &'static str| {

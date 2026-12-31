@@ -12,12 +12,11 @@ use crate::character::{Character, CharacterOut};
 use crate::character_type::CharacterType;
 use crate::events::{ClearedEffect, NextEffect};
 use crate::night_step::NightStep;
-use crate::player::{Death, PlayerOut};
+use crate::player::{Death, DeathCause, PlayerOut};
 use crate::script::Script;
 use crate::scripts::get_script_by_name;
 use crate::status_effect::{
-    EffectRule, Expiry, PlayerId, ReminderOut, StatusEffect, StatusEffectOut, IS_THE_DRUNK,
-    IS_THE_LUNATIC,
+    EffectRule, Expiry, PlayerId, ReminderOut, StatusEffect, StatusEffectOut, IS_THE_LUNATIC,
 };
 
 /// Day/night phase of the game. Nights are for character abilities (and
@@ -139,13 +138,24 @@ pub enum Ending {
     SaintExecuted,
     MayorHeldOut,
     VortoxUnfed,
+    TwinExecuted,
+    /// Someone was executed on the day the Mastermind added.
+    LastExecution {
+        evil: bool,
+    },
 }
 
 impl Ending {
     pub fn winner(self) -> Alignment {
         match self {
-            Ending::DemonDead | Ending::MayorHeldOut => Alignment::Good,
-            Ending::TwoLeft | Ending::SaintExecuted | Ending::VortoxUnfed => Alignment::Evil,
+            Ending::DemonDead | Ending::MayorHeldOut | Ending::LastExecution { evil: true } => {
+                Alignment::Good
+            }
+            Ending::TwoLeft
+            | Ending::SaintExecuted
+            | Ending::VortoxUnfed
+            | Ending::TwinExecuted
+            | Ending::LastExecution { evil: false } => Alignment::Evil,
         }
     }
 
@@ -157,6 +167,13 @@ impl Ending {
             Ending::SaintExecuted => "The Saint was executed.",
             Ending::MayorHeldOut => "Three were left and nobody was executed, with a living Mayor.",
             Ending::VortoxUnfed => "Nobody was executed, with a Vortox in play.",
+            Ending::TwinExecuted => "The good twin was executed.",
+            Ending::LastExecution { evil: true } => {
+                "An evil player was executed on the Mastermind’s last day."
+            }
+            Ending::LastExecution { evil: false } => {
+                "A good player was executed on the Mastermind’s last day."
+            }
         }
     }
 
@@ -173,6 +190,13 @@ impl Ending {
                  have won (unless the Mayor is drunk or poisoned)."
             }
             Ending::VortoxUnfed => "Nobody was executed with a Vortox in play — evil may have won.",
+            Ending::TwinExecuted => "The good twin was executed — evil may have won.",
+            Ending::LastExecution { evil: true } => {
+                "An evil player was executed on the Mastermind's extra day — good may have won."
+            }
+            Ending::LastExecution { evil: false } => {
+                "A good player was executed on the Mastermind's extra day — evil may have won."
+            }
         }
     }
 }
@@ -653,6 +677,12 @@ impl GameState {
         }
     }
 
+    /// Whether `name` made one of today's nominations.
+    pub fn has_nominated_today(&self, name: &str) -> bool {
+        let id = self.player_id(name);
+        id.is_some() && self.nominations.iter().any(|n| n.nominator == id)
+    }
+
     // --- Derived vote info ---
 
     /// Players who register as alive.
@@ -878,16 +908,23 @@ impl GameState {
         }
         let saint_executed = self.day.executions.iter().any(|e| {
             let player = self.players.iter().find(|p| p.id == e.player);
+            // One who was dead already keeps the death they had.
+            let died = |p: &PlayerState| p.death.is_some_and(|d| d.cause == DeathCause::Executed);
             e.result == ExecutionResult::Died
-                && player.is_some_and(|p| {
-                    p.acts_as("Saint") && !p.is_impaired() && !p.has_effect(IS_THE_DRUNK)
-                })
+                && player.is_some_and(|p| p.acts_as("Saint") && died(p) && self.is_able(p))
         });
         if saint_executed {
             return Some(Ending::SaintExecuted);
         }
+        let twins = self.twins();
+        if let Some((_, good)) = twins {
+            if self.day.executions.iter().any(|e| e.player == good.id) {
+                return Some(Ending::TwinExecuted);
+            }
+        }
+        let good_can_win = !twins.is_some_and(|(evil, good)| evil.is_alive && good.is_alive);
         if demons.iter().all(|p| !p.is_truly_alive()) {
-            return Some(Ending::DemonDead);
+            return self.after_the_demon(&demons).filter(|_| good_can_win);
         }
         let living_non_travelers = self
             .players
@@ -900,18 +937,64 @@ impl GameState {
         if self.day.ended && self.day.executions.is_empty() {
             if demons
                 .iter()
-                .any(|p| p.is_truly_alive() && p.acts_as("Vortox"))
+                .any(|p| p.is_truly_alive() && p.acts_as("Vortox") && self.is_able(p))
             {
                 return Some(Ending::VortoxUnfed);
             }
-            let mayor = self.players.iter().any(|p| {
-                p.is_alive && p.acts_as("Mayor") && !p.is_impaired() && !p.has_effect(IS_THE_DRUNK)
-            });
-            if mayor && self.living_player_count() == 3 {
+            let mayor = self.living_and_able("Mayor").is_some();
+            if mayor && good_can_win && self.living_player_count() == 3 {
                 return Some(Ending::MayorHeldOut);
             }
         }
         None
+    }
+
+    /// The living player whose ability as this character works now.
+    fn living_and_able(&self, character_name: &str) -> Option<&PlayerState> {
+        let mut players = self.players.iter();
+        players.find(|p| p.is_alive && p.acts_as(character_name) && self.is_able(p))
+    }
+
+    /// The evil and the good twin, while the Evil Twin's ability works.
+    fn twins(&self) -> Option<(&PlayerState, &PlayerState)> {
+        let holder = self.living_and_able("Evil Twin")?;
+        let other = self.players.iter().find(|p| {
+            let mut effects = p.status_effects.iter();
+            effects.any(|e| e.name == "Twin" && e.source == Some(holder.id))
+        })?;
+        match (holder.alignment.as_str(), other.alignment.as_str()) {
+            ("evil", "good") => Some((holder, other)),
+            ("good", "evil") => Some((other, holder)),
+            _ => None,
+        }
+    }
+
+    /// Every Demon is dead. Good wins, unless one was executed with a Mastermind
+    /// in play: then there is one more day, and an execution decides it.
+    fn after_the_demon(&self, demons: &[&PlayerState]) -> Option<Ending> {
+        let executed = demons
+            .iter()
+            .filter_map(|p| p.death)
+            .filter(|death| death.cause == DeathCause::Executed)
+            .map(|death| death.number)
+            .max();
+        let (Some(day), Some(_)) = (executed, self.living_and_able("Mastermind")) else {
+            return Some(Ending::DemonDead);
+        };
+        if self.day_number <= day {
+            return None;
+        }
+        if self.day_number > day + 1 {
+            return Some(Ending::DemonDead);
+        }
+        let last = self.day.executions.first();
+        let last = last.and_then(|e| self.players.iter().find(|p| p.id == e.player));
+        match last {
+            Some(player) => Some(Ending::LastExecution {
+                evil: player.alignment == "evil",
+            }),
+            None => self.day.ended.then_some(Ending::DemonDead),
+        }
     }
 
     /// The same for clients: who would win, and why.

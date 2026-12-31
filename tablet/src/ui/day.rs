@@ -32,6 +32,8 @@ impl App {
             Page::Count => self.render_count(&state.base, window, cx),
             Page::Counted => self.render_counted(&state.base, window, cx),
             Page::Sundown => self.render_sundown(&state.base, window, cx),
+            Page::Someone => self.render_someone(&state.base, window, cx),
+            Page::Ending => self.render_winner(&state.base, window, cx),
             Page::Recount => self.render_recount(&state.base, window, cx),
             Page::Result => self.render_result(&state.base, window, cx),
         }
@@ -408,6 +410,12 @@ impl App {
         };
         let note_color = if shown { GOLD } else { 0xc9aeab };
         let ending = self.ending_buttons(game, Page::Town, window, cx);
+        let toggle = self
+            .option(Act::Peek, shown)
+            .flex_col()
+            .h(u(92.))
+            .child(line(peek, 26., if shown { GOLD } else { WHITE }))
+            .child(label(note, 18., note_color));
         let right = div()
             .flex_1()
             .pt(u(20.))
@@ -415,37 +423,38 @@ impl App {
             .pr(u(32.))
             .flex()
             .flex_col()
-            .gap(u(24.))
-            .child(
-                div()
-                    .flex()
-                    .gap(u(48.))
-                    .child(count(alive.to_string(), "alive"))
-                    .when(open, |counts| {
-                        counts.child(count(needed.to_string(), votes))
-                    }),
-            )
-            .child(prose(block, 24., color))
-            .children(
-                game.storyteller_note
-                    .as_ref()
-                    .map(|note| prose(turn::polish(note), 23., WARNING)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(10.))
-                    .child(line("Timer", 22., TEXT).mr(u(12.)))
-                    .children(presets),
-            )
-            .child(
-                self.option(Act::Peek, shown)
-                    .flex_col()
-                    .h(u(92.))
-                    .child(line(peek, 26., if shown { GOLD } else { WHITE }))
-                    .child(label(note, 18., note_color)),
-            );
+            .gap(u(24.));
+        let public = |right: Div| {
+            right
+                .child(
+                    div()
+                        .flex()
+                        .gap(u(48.))
+                        .child(count(alive.to_string(), "alive"))
+                        .when(open, |counts| {
+                            counts.child(count(needed.to_string(), votes))
+                        }),
+                )
+                .child(prose(block, 24., color))
+                .children(
+                    game.storyteller_note
+                        .as_ref()
+                        .map(|note| prose(turn::polish(note), 23., WARNING)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(10.))
+                        .child(line("Timer", 22., TEXT).mr(u(12.)))
+                        .children(presets),
+                )
+        };
+        // What to remember takes the place of what the town knows anyway.
+        let right = match shown {
+            true => right.child(toggle).children(self.render_notes(game, cx)),
+            false => public(right).child(toggle),
+        };
         let buttons = match ending {
             Some(buttons) => buttons,
             None if today::can_nominate(game) => self.day_buttons(
@@ -461,6 +470,7 @@ impl App {
         let others = vec![
             self.small_button(Act::Characters, "Characters"),
             self.fix_button(),
+            self.small_button(Act::View(View::Ending), "End the game"),
         ];
         frame(
             self.day_top(day, String::new(), others),
@@ -570,10 +580,11 @@ impl App {
                 self.day_buttons(again, night, true, window, cx)
             }
         };
+        let end = self.small_button(Act::View(View::Ending), "End the game");
         let day = format!("Day {}, sundown", game.day_number);
         let alive = format!("{} alive", game.living_player_count);
         frame(
-            self.day_top(day, alive, Vec::new()),
+            self.day_top(day, alive, vec![end]),
             left,
             div().flex_1(),
             buttons,

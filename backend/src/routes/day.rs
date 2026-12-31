@@ -158,11 +158,13 @@ async fn announce_death(
 
 /// Check that a nomination is valid right now, returning whether it is a call
 /// for exile (the nominee is a traveler). Dead players may be nominated, but
-/// only living players may nominate, once per day each.
+/// only living players may nominate, once per day each. Once hands are `counted`
+/// the nominator may be dead: the Witch's curse kills them on the spot.
 fn validate_nomination(
     game: &GameState,
     player_name: &str,
     nominator: Option<&str>,
+    counted: bool,
 ) -> AppResult<bool> {
     if !game.is_day() {
         return Err(
@@ -223,7 +225,11 @@ fn validate_nomination(
             )
             .code(ErrorCode::CannotNominate));
         }
-        if !game.eligible_nominators().iter().any(|n| n == name) {
+        let may = match counted {
+            true => !game.has_nominated_today(name),
+            false => game.eligible_nominators().iter().any(|n| n == name),
+        };
+        if !may {
             return Err(AppError::bad_request(format!(
                 "{name} can't nominate (dead, or already nominated today)"
             ))
@@ -294,13 +300,13 @@ struct FinishedVote<'a> {
 }
 
 /// Validate and record a finished vote, returning its outcome. Shared by
-/// `POST /game/nominations` and `POST /game/vote/confirm` (the latter already
-/// played the drama sting at `vote/start`, so it skips it here). A traveler's
+/// `POST /game/nominations` and `POST /game/vote/confirm`, whose hands were `counted`
+/// in an open vote, so the drama sting has played already. A traveler's
 /// vote is recorded as a call for exile.
 async fn resolve_nomination(
     state: &AppState,
     vote: FinishedVote<'_>,
-    fire_drama: bool,
+    counted: bool,
 ) -> AppResult<NominationOutcome> {
     let FinishedVote {
         player_name,
@@ -313,7 +319,7 @@ async fn resolve_nomination(
     let change = state
         .manager
         .execute(|game| {
-            let is_exile = validate_nomination(game, player_name, nominator)?;
+            let is_exile = validate_nomination(game, player_name, nominator, counted)?;
             validate_voters(game, voters, &who_can_vote(game, is_exile))?;
             if judge.is_some() {
                 validate_judge(game, nominator, is_exile)?;
@@ -364,7 +370,7 @@ async fn resolve_nomination(
     }
     if died && auto.death {
         state.effects.trigger(LightingScene::Death, false).await;
-    } else if fire_drama && outcome == NominationOutcome::OnTheBlock && auto.nomination {
+    } else if !counted && outcome == NominationOutcome::OnTheBlock && auto.nomination {
         state.effects.trigger(LightingScene::Drama, false).await;
     }
     Ok(outcome)
@@ -435,7 +441,7 @@ async fn record_nomination(
             votes: req.votes,
             judge: req.judge,
         },
-        true,
+        false,
     )
     .await?;
     // A live tally for the same nominee is superseded by the direct result.
@@ -552,7 +558,7 @@ async fn start_vote(
     AppJson(req): AppJson<StartVoteRequest>,
 ) -> AppResult<Json<GameStateResponse>> {
     let game = state.manager.get_state().await?;
-    let is_exile = validate_nomination(&game, &req.player_name, req.nominator.as_deref())?;
+    let is_exile = validate_nomination(&game, &req.player_name, req.nominator.as_deref(), false)?;
     state
         .vote
         .start(req.player_name, req.nominator, is_exile)
@@ -695,7 +701,7 @@ async fn confirm_vote(
             votes: req.votes,
             judge: req.judge,
         },
-        false,
+        true,
     )
     .await
     {

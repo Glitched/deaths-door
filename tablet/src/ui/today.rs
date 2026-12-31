@@ -1,10 +1,12 @@
 //! The day, without drawing it: which page it is on, what to say aloud, how a
 //! count is going, and what the votes come to.
 
+use deaths_door::alignment::Alignment;
 use deaths_door::character_type::CharacterType;
 use deaths_door::game_state::{ExecutionResult, Nomination, NominationOutcome, Phase};
-use deaths_door::player::PlayerOut;
+use deaths_door::player::{DeathCause, PlayerOut};
 use deaths_door::routes::game::{GameStateBase, GameStateResponse};
+use deaths_door::status_effect::Expiry;
 use deaths_door::vote::VoteInProgress;
 
 use super::plan::capital;
@@ -20,6 +22,10 @@ pub enum View {
     /// What the last vote came to.
     Counted,
     Sundown,
+    /// Choosing someone to execute whom the votes don't say.
+    Someone,
+    /// Saying who has won.
+    Ending,
 }
 
 /// What the screen shows.
@@ -33,6 +39,8 @@ pub enum Page {
     /// The last vote was recorded.
     Counted,
     Sundown,
+    Someone,
+    Ending,
     /// Changing whose hands were up in an earlier vote.
     Recount,
     /// The day is over, with or without an execution.
@@ -66,6 +74,8 @@ impl Choice {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Today {
     pub view: View,
+    /// Who was dead yesterday and is alive again.
+    pub back: Vec<String>,
     /// Deaths announced this morning, in order.
     pub told: Vec<String>,
     /// The ways to be found that are left for this morning, the next three
@@ -83,8 +93,10 @@ pub struct Today {
     pub voters: Vec<String>,
     /// Whose execution, if it isn't what the votes say.
     pub choice: Option<Choice>,
-    /// What the execution does, if they don't simply die.
-    pub fate: ExecutionResult,
+    /// What the execution does, if not what the rules say.
+    pub fate: Option<ExecutionResult>,
+    /// Who has won, as chosen on the page that ends the game.
+    pub wins: Option<Alignment>,
     /// The nomination whose hands are being changed, and those that were up.
     pub recount: Option<(String, Vec<String>)>,
     /// Who was executed although already dead.
@@ -114,7 +126,9 @@ impl Today {
 
     pub fn page(&self, state: &GameStateResponse) -> Page {
         let game = &state.base;
-        if !game.deaths_to_announce.is_empty() {
+        if self.view == View::Ending {
+            Page::Ending
+        } else if !game.deaths_to_announce.is_empty() {
             Page::Dawn
         } else if state.vote_in_progress.is_some() {
             Page::Count
@@ -132,6 +146,8 @@ impl Today {
                 View::Nominate => Page::Nominate,
                 View::Counted => Page::Counted,
                 View::Sundown => Page::Sundown,
+                View::Someone => Page::Someone,
+                View::Ending => Page::Ending,
             }
         }
     }
@@ -191,11 +207,15 @@ impl Today {
         if game.phase != Phase::Day || !game.deaths_to_announce.is_empty() {
             return None;
         }
-        let wins = match over.winner {
-            deaths_door::alignment::Alignment::Good => "Good wins",
-            _ => "Evil wins",
-        };
+        let wins = wins(&over.winner);
         (self.kept_playing.as_ref() != Some(&over.why)).then_some((over.why.as_str(), wins))
+    }
+}
+
+pub fn wins(winner: &Alignment) -> &'static str {
+    match winner {
+        Alignment::Good => "Good wins",
+        _ => "Evil wins",
     }
 }
 
@@ -321,6 +341,10 @@ pub fn read_aloud(game: &GameStateBase, today: &Today) -> String {
         let votes = if needed == 1 { "vote" } else { "votes" };
         town += &format!(", so it takes {} {votes} to execute", number(needed));
     }
+    if !today.back.is_empty() {
+        let are = if today.back.len() == 1 { "is" } else { "are" };
+        town = format!("{} {are} alive again. {town}", list(&today.back));
+    }
     match today.told.as_slice() {
         [] => format!("Open your eyes, everyone. Nobody died in the night. {town}."),
         told => {
@@ -338,29 +362,107 @@ pub fn read_aloud(game: &GameStateBase, today: &Today) -> String {
     }
 }
 
+/// Whether `player`'s ability works now.
+fn is_able(player: &PlayerOut) -> bool {
+    player.impairments.is_empty() && !player.status_effects.iter().any(|e| e == "No Ability")
+}
+
+/// Whether `player` has a reminder that counts: one from somebody drunk or
+/// poisoned does nothing.
+fn holds(game: &GameStateBase, player: &PlayerOut, reminder: &str) -> bool {
+    player.reminders.iter().any(|r| {
+        let source = r.source.as_ref().and_then(|name| turn::player(game, name));
+        r.name == reminder && source.is_none_or(is_able)
+    })
+}
+
 /// What the storyteller has to remember today, player by player.
 pub fn notes(game: &GameStateBase) -> Vec<(&PlayerOut, String)> {
     let mut notes = Vec::new();
-    for player in game.players.iter().filter(|p| p.is_alive) {
+    for player in &game.players {
         let mut note = |text: String| notes.push((player, text));
-        let has = |name: &str| player.status_effects.iter().any(|e| e == name);
-        if has("Poisoned") {
-            note("Stays poisoned until dusk.".into());
-        }
-        let able = player.impairments.is_empty() && !has("No Ability");
-        match player.true_character.as_str() {
-            "Butler" if able => {
-                let master = master(game).map_or("their master", |m| m.name.as_str());
-                note(format!("May only vote if {master} votes."));
+        let me = &player.true_character;
+        if !player.is_alive {
+            // Told of it this morning, or killed since.
+            let now = player.death.is_some_and(|d| d.number == game.day_number);
+            let told = !game.deaths_to_announce.contains(&player.name);
+            if now && told && is_able(player) {
+                match me.as_str() {
+                    "Klutz" => note("Klutz. Now chooses a living player, and good loses if that player is evil.".into()),
+                    "Moonchild" => note("Moonchild. Now chooses a living player, who dies tonight if they are good.".into()),
+                    _ => {}
+                }
             }
-            "Virgin" if able => note(
+            continue;
+        }
+        for state in ["Poisoned", "Drunk"] {
+            let mut reminders = player.reminders.iter();
+            if let Some(found) = reminders.find(|r| r.name.starts_with(state)) {
+                // The Courtier's "Drunk 1" goes on as "Drunk 2".
+                let dusk = found.name == state && found.expires == Some(Expiry::Dusk);
+                note(format!("{state}{}.", if dusk { " until dusk" } else { "" }));
+            }
+        }
+        if holds(game, player, "Cursed") && witch_strikes(game, &player.name) {
+            note("Cursed. Dies on nominating anyone today.".into());
+        }
+        if holds(game, player, "Mad") {
+            note("Mad. May be executed for not keeping it up.".into());
+        }
+        if holds(game, player, "Survives Execution") {
+            note("Survives if they are executed today.".into());
+        }
+        if holds(game, player, "Cannot die") {
+            note("Can’t die, thanks to the Tea Lady.".into());
+        }
+        if holds(game, player, "Twin") && !is_evil(player) {
+            note("The good twin. Evil wins if they are executed.".into());
+        }
+        if !is_able(player) {
+            continue;
+        }
+        let three = game.living_player_count == 3;
+        match me.as_str() {
+            "Butler" => {
+                let master = master(game).map_or("their master", |m| m.name.as_str());
+                note(format!("Butler. May only vote if {master} votes."));
+            }
+            "Virgin" => note(
                 "Virgin, not nominated yet. If the first to nominate them is a Townsfolk, execute the nominator at once.".into(),
             ),
-            "Saint" if able => note("Saint. Evil wins if they are executed.".into()),
+            "Saint" => note("Saint. Evil wins if they are executed.".into()),
+            "Mayor" if three => note("Mayor. Good wins if nobody is executed today.".into()),
+            "Mutant" => note("Mutant. May be executed for hinting that they are an Outsider.".into()),
+            "Juggler" if game.day_number == 1 => {
+                note("Juggler. May guess up to five players’ characters today.".into());
+            }
+            "Vortox" => note("Vortox. Evil wins if nobody is executed today.".into()),
+            "Gossip" => note("Gossip. If what they say in public today is true, somebody dies tonight.".into()),
+            "Minstrel" => note("Minstrel. If a Minion is executed and dies, everyone else is drunk until dusk tomorrow.".into()),
+            "Fool" => note("Fool. Survives the first time they would die.".into()),
+            "Sailor" => note("Sailor. Can’t die.".into()),
+            "Pacifist" => note("Pacifist. A good player who is executed might not die.".into()),
+            "Zombuul" => note("Zombuul. Only seems to die the first time.".into()),
+            "Mastermind" => note(mastermind(game)),
             _ => {}
         }
     }
     notes
+}
+
+fn mastermind(game: &GameStateBase) -> String {
+    let executed = game.players.iter().any(|p| {
+        p.character.category == CharacterType::Demon
+            && p.true_character == p.character.name
+            && p.death
+                .is_some_and(|d| d.cause == DeathCause::Executed && d.number + 1 >= game.day_number)
+    });
+    let still = game.game_over.is_none() && game.winner.is_none();
+    match executed && still {
+        true => "Mastermind. The Demon was executed, so there is one more day. Whoever is executed on it, their team loses.",
+        false => "Mastermind. If the Demon is executed, there is one more day.",
+    }
+    .into()
 }
 
 fn master(game: &GameStateBase) -> Option<&PlayerOut> {
@@ -707,6 +809,106 @@ pub fn fates(game: &GameStateBase) -> Vec<(ExecutionResult, &'static str)> {
         fates.insert(0, (ExecutionResult::Died, "Dies"));
     }
     fates
+}
+
+/// What the rules say executing `name` does, and why it isn't simply death.
+pub fn by_the_rules(game: &GameStateBase, name: &str) -> (ExecutionResult, Option<String>) {
+    let survives = |why: String| (ExecutionResult::Survived, Some(why));
+    let Some(who) = player(game, name).filter(|p| p.is_alive) else {
+        return (ExecutionResult::Died, None);
+    };
+    if holds(game, who, "Survives Execution") {
+        return survives(format!("The Devil’s Advocate chose {name}, who survives."));
+    }
+    if holds(game, who, "Cannot die") {
+        return survives(format!("The Tea Lady protects {name}, who survives."));
+    }
+    match who.true_character.as_str() {
+        "Sailor" if is_able(who) => survives(format!("{name} is the Sailor, and can’t die.")),
+        "Fool" if is_able(who) => survives(format!(
+            "{name} is the Fool, and survives. That uses up their ability."
+        )),
+        "Zombuul" if is_able(who) => (
+            ExecutionResult::AppearsDead,
+            Some(format!("{name} is the Zombuul, and only seems to die.")),
+        ),
+        _ => (ExecutionResult::Died, None),
+    }
+}
+
+/// Everything executing `name` sets off, for the storyteller's eyes.
+pub fn consequences(game: &GameStateBase, name: &str) -> Vec<String> {
+    let Some(who) = player(game, name) else {
+        return Vec::new();
+    };
+    if !who.is_alive {
+        return vec![format!("{name} is already dead.")];
+    }
+    let (result, why) = by_the_rules(game, name);
+    let mut lines = vec![why.unwrap_or(format!("{name} dies."))];
+    if holds(game, who, "Twin") && !is_evil(who) {
+        lines.push("They are the good twin, so evil wins.".into());
+    }
+    if result != ExecutionResult::Died {
+        return lines;
+    }
+    if who.true_character == "Saint" && is_able(who) {
+        lines.push("They are the Saint, so evil wins.".into());
+    }
+    if let Some((heir, demon)) = takes_over(game, name) {
+        lines.push(format!(
+            "{heir} is the Scarlet Woman, and becomes the {demon}."
+        ));
+    }
+    if let Some(minstrel) = minstrel_plays(game, name) {
+        lines.push(format!(
+            "{minstrel} is the Minstrel, so everyone else is drunk until dusk tomorrow."
+        ));
+    }
+    let mut players = game.players.iter();
+    let pacifist = players.find(|p| p.is_alive && p.true_character == "Pacifist" && is_able(p));
+    if let Some(pacifist) = pacifist.filter(|_| !is_evil(who)) {
+        lines.push(format!(
+            "{} is the Pacifist, so they might survive.",
+            pacifist.name
+        ));
+    }
+    lines
+}
+
+/// Whether surviving uses up `name`'s own ability: the Fool's, unless
+/// something else saved them.
+pub fn spends_fool(game: &GameStateBase, name: &str) -> bool {
+    player(game, name).is_some_and(|p| {
+        p.is_alive
+            && p.true_character == "Fool"
+            && is_able(p)
+            && !holds(game, p, "Survives Execution")
+            && !holds(game, p, "Cannot die")
+    })
+}
+
+/// The living, sober Minstrel, if executing `name` makes everyone else drunk.
+pub fn minstrel_plays<'a>(game: &'a GameStateBase, name: &str) -> Option<&'a str> {
+    player(game, name).filter(|p| p.is_alive && p.character.category == CharacterType::Minion)?;
+    let mut players = game.players.iter();
+    let minstrel = players.find(|p| p.is_alive && p.true_character == "Minstrel" && is_able(p));
+    minstrel.map(|p| p.name.as_str())
+}
+
+/// Whether `by` dies for nominating, as the Witch chose them. Not once only
+/// three are left.
+pub fn witch_strikes(game: &GameStateBase, by: &str) -> bool {
+    let players = game.players.iter();
+    let town = players.filter(|p| p.is_alive && p.character.category != CharacterType::Traveler);
+    let cursed = player(game, by).is_some_and(|p| p.is_alive && holds(game, p, "Cursed"));
+    cursed && town.count() > 3
+}
+
+/// Whether anyone can be executed without a nomination, if the storyteller
+/// says so. A traveler is exiled instead.
+pub fn can_be_executed(game: &GameStateBase, name: &str) -> bool {
+    !is_traveler(game, name)
 }
 
 #[cfg(test)]

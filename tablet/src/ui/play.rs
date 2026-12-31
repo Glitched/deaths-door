@@ -99,6 +99,8 @@ struct Night {
     version: i64,
     drafts: Drafts,
     place: Place,
+    #[serde(default)]
+    buried: Vec<PlayerId>,
 }
 
 const NIGHT: &str = "night.json";
@@ -173,6 +175,8 @@ pub struct Game {
     pub place: Place,
     pub drafts: Drafts,
     pub today: Today,
+    /// Who was dead when night fell, to tell who is alive again.
+    buried: Vec<PlayerId>,
     /// Secrets that show by day, until this ends.
     pub peek: Option<Task<()>>,
     /// How each player's game ended, by name, once it is over.
@@ -271,6 +275,7 @@ impl Game {
             place: Place::Step,
             drafts: Drafts::new(),
             today: Today::default(),
+            buried: Vec::new(),
             peek: None,
             fates: HashMap::new(),
             copied: Copied::No,
@@ -312,6 +317,12 @@ impl Game {
                 self.own_card = None;
                 if matches!(self.over, Over::Asleep | Over::Compose(_)) {
                     self.over = Over::Nothing;
+                }
+                // Not on the way back from the next morning, when some of them
+                // are alive again.
+                if is.phase == Phase::Night && was.day_number == is.day_number {
+                    let dead = is.players.iter().filter(|p| !p.is_alive);
+                    self.buried = dead.map(|p| p.id).collect();
                 }
                 self.new_day(is, was.phase == Phase::Night);
             }
@@ -395,6 +406,7 @@ impl Game {
             version: game.version,
             drafts: self.drafts.clone(),
             place: self.place.clone(),
+            buried: self.buried.clone(),
         });
         if night != self.kept {
             if let Err(error) = settings::save(&self.folder, NIGHT, &night) {
@@ -415,6 +427,7 @@ impl Game {
         if let Some(night) = night.filter(tonight) {
             self.drafts = night.drafts;
             self.place = night.place;
+            self.buried = night.buried;
         }
     }
 

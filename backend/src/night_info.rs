@@ -228,7 +228,7 @@ impl GameState {
     }
 
     /// Whether a player's ability works right now.
-    fn is_able(&self, player: &PlayerState) -> bool {
+    pub(crate) fn is_able(&self, player: &PlayerState) -> bool {
         !player.has_effect("No Ability") && self.impairments(player).is_empty()
     }
 
