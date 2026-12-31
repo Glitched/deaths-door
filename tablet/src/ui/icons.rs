@@ -115,6 +115,13 @@ fn recolor(color: [f32; 3], tone: Tone) -> [f32; 3] {
     let gray = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
     match tone {
         Tone::Evil => {
+            // The art of a good character is blue, and they may have turned.
+            let [r, g, b] = color;
+            let color = if b > r {
+                [b, r.min(g), r.min(g)]
+            } else {
+                color
+            };
             let bright = color.map(|c| (c * 1.7).min(1.));
             let gray = gray(bright);
             bright.map(|c| gray + (c - gray) * 1.2)
@@ -186,7 +193,9 @@ mod tests {
                 assert!(r >= g && g >= b && r - b < 0.12, "{r} {g} {b}");
             }
         }
-        let [r, g, _] = recolor([0.6, 0.05, 0.05], Tone::Evil);
-        assert!(r > 0.95 && g < 0.1);
+        for color in [[0.6, 0.05, 0.05], [0.05, 0.3, 0.6]] {
+            let [r, g, b] = recolor(color, Tone::Evil);
+            assert!(r > 0.95 && g < 0.1 && b < 0.1);
+        }
     }
 }

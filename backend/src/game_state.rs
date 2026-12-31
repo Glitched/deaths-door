@@ -1080,8 +1080,19 @@ impl GameState {
     }
 
     fn effect_rule(&self, source: &PlayerState, effect: &str) -> EffectRule {
-        self.get_script()
-            .and_then(|s| s.get_any(&source.character_name))
+        let Some(script) = self.get_script() else {
+            return EffectRule::default();
+        };
+        let introduces = |c: &&Character| c.status_effects.iter().any(|e| e == effect);
+        // A Philosopher keeps up what they did before they became another.
+        let before = source.has_effect("Is the Philosopher");
+        let before = before.then(|| script.get_any("Philosopher")).flatten();
+        script
+            .get_any(&source.character_name)
+            .filter(introduces)
+            // The Lunatic holds the Demon they believe they are.
+            .or_else(|| script.get_any(source.acting_character()).filter(introduces))
+            .or(before)
             .map(|c| c.effect_rule(effect))
             .unwrap_or_default()
     }
@@ -1176,6 +1187,18 @@ impl GameState {
         let Some(player) = self.get_player(player_name) else {
             return Vec::new();
         };
+        // The Vigormortis lets a Minion it kills keep their ability.
+        if player.has_effect("Has Ability") {
+            return Vec::new();
+        }
+        self.effects_ended_by_ability(player_name)
+    }
+
+    /// Reminders that end with the ability of `player_name`.
+    fn effects_ended_by_ability(&self, player_name: &str) -> Vec<ClearedEffect> {
+        let Some(player) = self.get_player(player_name) else {
+            return Vec::new();
+        };
         self.collect_effects(|_, e| {
             // Reminders without a source are matched on the character alone.
             e.source.is_none_or(|id| id == player.id)
@@ -1186,7 +1209,7 @@ impl GameState {
     /// Reminders that end because `player_name` becomes a new character: those
     /// their old ability kept up, and their own spent-ability marker.
     pub fn effects_ended_by_change(&self, player_name: &str) -> Vec<ClearedEffect> {
-        let mut cleared = self.effects_ended_by_death(player_name);
+        let mut cleared = self.effects_ended_by_ability(player_name);
         cleared.extend(self.collect_effects(|p, e| {
             p.name == player_name && e.name == "No Ability" && e.source.is_none_or(|id| id == p.id)
         }));

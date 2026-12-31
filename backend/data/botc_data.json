@@ -851,7 +851,8 @@
           "name": "Philosopher",
           "description": "The Philosopher might choose a good character. If they did, give them that ability; if that character is in play, that player is drunk.",
           "always_show": false,
-          "show_when_dead": false
+          "show_when_dead": false,
+          "show_when_changed": true
         },
         {
           "name": "Minion Info",
@@ -940,7 +941,8 @@
           "name": "Philosopher",
           "description": "The Philosopher might choose a good character. If they did, give them that ability; if that character is in play, that player is drunk.",
           "always_show": false,
-          "show_when_dead": false
+          "show_when_dead": false,
+          "show_when_changed": true
         },
         {
           "name": "Snake Charmer",
@@ -968,7 +970,8 @@
           "description": "The Pit-Hag points to a player and a character on the sheet. If that character is not in play, wake that player and show the YOU ARE card and the new character token. If it is in play, nothing happens.",
           "always_show": false,
           "show_when_dead": false,
-          "choose": 1
+          "choose": 1,
+          "show_when_changed": true
         },
         {
           "name": "Fang Gu",
@@ -1117,8 +1120,18 @@
           "alignment": "good",
           "category": "townsfolk",
           "status_effects": [
-            "Chosen"
-          ]
+            "Chosen",
+            "Chosen Last Night"
+          ],
+          "effect_rules": {
+            "Chosen": {
+              "expires": "dawn",
+              "becomes": "Chosen Last Night"
+            },
+            "Chosen Last Night": {
+              "expires": "dawn"
+            }
+          }
         },
         {
           "name": "Innkeeper",
@@ -1299,6 +1312,11 @@
           "status_effects": [
             "Chosen"
           ],
+          "effect_rules": {
+            "Chosen": {
+              "expires": "dawn"
+            }
+          },
           "global_status_effects": [
             "Is the Lunatic"
           ]
@@ -1326,11 +1344,16 @@
           "alignment": "evil",
           "category": "minion",
           "status_effects": [
-            "Survives Execution"
+            "Survives Execution",
+            "Chosen Last Night"
           ],
           "effect_rules": {
+            "Chosen Last Night": {
+              "expires": "dawn"
+            },
             "Survives Execution": {
               "expires": "dusk",
+              "becomes": "Chosen Last Night",
               "ends_with_source": true
             }
           }
@@ -1586,7 +1609,8 @@
           "name": "Lunatic",
           "description": "Do whatever is needed to simulate the Demon for the Lunatic.",
           "always_show": false,
-          "show_when_dead": false
+          "show_when_dead": false,
+          "choose": 1
         },
         {
           "name": "Exorcist",
@@ -1664,6 +1688,7 @@
           "description": "If the Moonchild used their ability to target a player today and that player is good, they die.",
           "always_show": false,
           "show_when_dead": true,
+          "choose": 1,
           "wakes": "nobody"
         },
         {

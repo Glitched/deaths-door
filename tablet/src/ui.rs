@@ -93,8 +93,8 @@ pub enum Act {
     Dawn,
     Seat(PlayerId),
     Answer(Answer),
-    /// The screen that tells a Minion they are the Imp now.
-    GoToNewImp,
+    /// The screen that tells somebody what a step did to them, by its number.
+    Tell(String, usize),
     Dies(String, bool),
     Heir(String),
     Mark(String),

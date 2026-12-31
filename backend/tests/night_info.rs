@@ -655,3 +655,102 @@ async fn every_step_of_every_script_is_planned() {
         }
     }
 }
+
+async fn mark_from(app: &axum::Router, name: &str, effect: &str, source: &str) {
+    let body = json!({ "name": name, "status_effect": effect, "source": source });
+    post_ok(app, "/players/add_status_effect", body).await;
+}
+
+async fn impairments(app: &axum::Router, name: &str) -> usize {
+    let state = get_ok(app, "/game/state").await;
+    let player = find_player(&state["players"], name);
+    player["impairments"].as_array().unwrap().len()
+}
+
+const MOON: [(&str, &str); 6] = [
+    ("Zoe", "Pukka"),
+    ("Exa", "Exorcist"),
+    ("Dev", "Devil's Advocate"),
+    ("Gil", "Gambler"),
+    ("Sal", "Sailor"),
+    ("Cor", "Courtier"),
+];
+
+#[tokio::test]
+async fn an_exorcised_demon_does_not_wake() {
+    let app = test_app();
+    game(&app, "bad_moon_rising", &MOON).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    let pukka = |state: Value| {
+        let steps = state["night_steps"].as_array().unwrap().clone();
+        steps.into_iter().find(|s| s["name"] == "Pukka").unwrap()
+    };
+    mark_from(&app, "Zoe", "Chosen", "Exa").await;
+    let step = pukka(get_ok(&app, "/game/state").await);
+    assert_eq!(step["skip"], "The Exorcist chose Zoe");
+
+    // Whoever is poisoned from the night before still dies.
+    mark_from(&app, "Gil", "Poisoned", "Zoe").await;
+    let step = pukka(get_ok(&app, "/game/state").await);
+    assert_eq!((&step["skip"], &step["wake"]), (&json!(null), &json!([])));
+
+    // A drunk Exorcist stops nobody.
+    mark_from(&app, "Exa", "Drunk", "Sal").await;
+    let step = pukka(get_ok(&app, "/game/state").await);
+    assert_eq!(step["wake"], json!(["Zoe"]));
+
+    // The choice is only for tonight, but known the night after.
+    let day = post_ok(&app, "/game/day/begin", json!({})).await;
+    let effects = &find_player(&day["players"], "Zoe")["status_effects"];
+    assert_eq!(effects, &json!(["Chosen Last Night"]));
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    let day = post_ok(&app, "/game/day/begin", json!({})).await;
+    let effects = &find_player(&day["players"], "Zoe")["status_effects"];
+    assert_eq!(effects, &json!([]));
+}
+
+#[tokio::test]
+async fn a_reminder_from_somebody_drunk_does_nothing() {
+    let app = test_app();
+    game(&app, "bad_moon_rising", &MOON).await;
+    mark_from(&app, "Gil", "Poisoned", "Zoe").await;
+    assert_eq!(impairments(&app, "Gil").await, 1);
+    mark_from(&app, "Zoe", "Drunk 1", "Cor").await;
+    assert_eq!(impairments(&app, "Gil").await, 0);
+    // Two who impair each other both count.
+    mark_from(&app, "Cor", "Poisoned", "Zoe").await;
+    assert_eq!(impairments(&app, "Zoe").await, 1);
+    assert_eq!(impairments(&app, "Cor").await, 1);
+}
+
+#[tokio::test]
+async fn a_kept_ability_keeps_its_reminders() {
+    let app = test_app();
+    let town = [
+        ("Vig", "Vigormortis"),
+        ("Wes", "Witch"),
+        ("Phil", "Philosopher"),
+        ("Clo", "Clockmaker"),
+        ("Oz", "Oracle"),
+    ];
+    game(&app, "sects_and_violets", &town).await;
+    post_ok(&app, "/game/day/begin", json!({})).await;
+    post_ok(&app, "/game/night/begin", json!({})).await;
+    mark_from(&app, "Oz", "Cursed", "Wes").await;
+    mark_from(&app, "Wes", "Has Ability", "Vig").await;
+    let kill = |name: &str| json!({ "name": name, "is_alive": false });
+    post_ok(&app, "/players/set_alive", kill("Wes")).await;
+    let state = get_ok(&app, "/game/state").await;
+    let effects = &find_player(&state["players"], "Oz")["status_effects"];
+    assert_eq!(effects, &json!(["Cursed"]));
+
+    // The Philosopher's drunk is theirs, whoever they become.
+    let become_ = json!({ "name": "Phil", "character": "Clockmaker" });
+    post_ok(&app, "/players/set_character", become_).await;
+    mark_from(&app, "Phil", "Is the Philosopher", "Phil").await;
+    mark_from(&app, "Clo", "Drunk", "Phil").await;
+    assert_eq!(impairments(&app, "Clo").await, 1);
+    post_ok(&app, "/players/set_alive", kill("Phil")).await;
+    assert_eq!(impairments(&app, "Clo").await, 0);
+}

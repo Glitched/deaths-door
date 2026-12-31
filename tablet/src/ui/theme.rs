@@ -82,7 +82,7 @@ pub fn effect(reminder: &str) -> u32 {
         _ if reminder.contains("Vote") || reminder.contains("Nominate") => LIME,
         "Cannot die" => CYAN,
         "Alive" => INDIGO,
-        "Cursed" | "Chosen" | "Ravenkeeper's Target" => LILAC,
+        "Cursed" | "Chosen" | "Chosen Last Night" | "Ravenkeeper's Target" => LILAC,
         // Counted up for whoever asks at night.
         "Abnormal" | "Correct" => INDIGO,
         _ => BLUE,
@@ -377,6 +377,7 @@ mod tests {
         match reminder {
             "No Ability" | "Once" | "Dead" => "No Ability",
             "Abnormal" | "Correct" => "Counted",
+            "Chosen Last Night" => "Chosen",
             _ if reminder.contains("Drunk") => "Drunk",
             _ if reminder.starts_with("Is the ") => "Is the",
             _ => reminder,

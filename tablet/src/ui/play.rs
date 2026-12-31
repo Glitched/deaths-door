@@ -27,7 +27,7 @@ use super::setup::Setup;
 use super::sheet::Leaf;
 use super::story::Story;
 use super::today::{Page, Today, View};
-use super::turn::{self, Draft, Edit, Face, Picks, Turn, picked};
+use super::turn::{self, Change, Draft, Edit, Face, Picks, Tell, Turn, picked};
 use super::{Act, App, SETTLE, sheet};
 use crate::link::{Request, Update};
 use crate::session::Session;
@@ -79,11 +79,8 @@ pub enum Copied {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     Step,
-    /// Telling a Minion that they are the Imp now.
-    NewImp {
-        old: String,
-        new: String,
-    },
+    /// Telling somebody what this step did to them, by its number.
+    Tell(String, usize),
     /// Every step is done. The server would begin the day at its "Dawn".
     Dawn,
 }
@@ -533,7 +530,7 @@ impl Game {
         self.send(what, vec![Request::new(path, body)], Then::Nothing, cx);
     }
 
-    /// The step being run, unless it is Dawn or the new Imp.
+    /// The step being run, unless it is Dawn.
     pub fn step<'a>(&self, game: &'a GameStateBase) -> Option<&'a NightStepOut> {
         let mut steps = game.night_steps.iter();
         steps.find(|s| s.step.name == game.current_night_step)
@@ -557,8 +554,10 @@ impl Game {
     }
 
     pub fn turn(&self, game: &GameStateBase) -> Turn {
+        if let Some((_, tell)) = self.telling() {
+            return Turn::tell(tell);
+        }
         match (&self.place, self.step(game)) {
-            (Place::NewImp { old, new }, _) => Turn::new_imp(game, old, new),
             (Place::Step, Some(step)) if step.step.name != "Dawn" => {
                 Turn::new(game, step, &self.draft(step))
             }
@@ -575,40 +574,59 @@ impl Game {
                         unfinished.push(turn.title);
                     }
                 }
-                if let Some(Place::NewImp { new, .. }) = self.new_imp()
-                    && !self.told_new_imp()
-                {
-                    unfinished.push(format!("telling {new} they are the Imp"));
+                for (step, draft) in &self.drafts {
+                    let untold = |(at, _): &(usize, &Tell)| !self.told(step, *at);
+                    let untold = draft.tells.iter().enumerate().filter(untold);
+                    unfinished.extend(untold.map(|(_, tell)| tell.task.clone()));
                 }
                 Turn::dawn(game, &dying, &unfinished)
             }
         }
     }
 
-    /// Telling whoever took over from the Imp tonight, for the rest of the night.
-    pub fn new_imp(&self) -> Option<Place> {
-        let imp = self.drafts.get("Imp").filter(|draft| draft.done)?;
-        let (old, new) = (imp.by.clone()?, imp.heir.clone()?);
-        Some(Place::NewImp { old, new })
+    /// Who has to hear of what `step` did, for the rest of the night.
+    pub fn tells(&self, step: &str) -> &[Tell] {
+        self.drafts.get(step).map_or(&[], |draft| &draft.tells)
     }
 
-    pub fn told_new_imp(&self) -> bool {
-        let told = self.drafts.get("New Imp");
+    /// Whether they saw their card.
+    fn told(&self, step: &str, at: usize) -> bool {
+        let told = self.drafts.get(&telling(step, at));
         told.is_some_and(|draft| !draft.seen.is_empty())
+    }
+
+    /// Who is being told something now, and the name of the draft for it.
+    fn telling(&self) -> Option<(String, &Tell)> {
+        let Place::Tell(step, at) = &self.place else {
+            return None;
+        };
+        Some((telling(step, *at), self.tells(step).get(*at)?))
+    }
+
+    /// Who hears of what `step` did next, after whoever is being told now.
+    pub fn next_tell(&self, step: &str) -> Option<usize> {
+        let now = match &self.place {
+            Place::Tell(here, at) if here == step => Some(*at),
+            _ => None,
+        };
+        let mut all = 0..self.tells(step).len();
+        all.find(|at| !self.told(step, *at) && now.is_none_or(|now| *at > now))
     }
 
     /// The draft that goes with what is on the screen.
     pub fn current_draft(&self, game: &GameStateBase) -> Draft {
+        if let Some((name, _)) = self.telling() {
+            return self.drafts.get(&name).cloned().unwrap_or_default();
+        }
         match (&self.place, self.step(game)) {
-            (Place::NewImp { .. }, _) => self.drafts.get("New Imp").cloned().unwrap_or_default(),
             (Place::Step, Some(step)) => self.draft(step),
             _ => Draft::default(),
         }
     }
 
     fn change_draft(&mut self, change: impl FnOnce(&mut Draft)) {
-        let name = match (&self.place, &self.state) {
-            (Place::NewImp { .. }, _) => "New Imp".to_string(),
+        let name = match (self.telling(), &self.state) {
+            (Some((name, _)), _) => name,
             (_, Some(state)) => state.base.current_night_step.clone(),
             _ => return,
         };
@@ -692,10 +710,8 @@ impl Game {
                     false => self.go(&step, cx),
                 }
             }
-            Act::GoToNewImp => {
-                if let Some(new_imp) = self.new_imp() {
-                    self.place = new_imp;
-                }
+            Act::Tell(step, at) if at < self.tells(&step).len() => {
+                self.place = Place::Tell(step, at);
             }
             Act::Dawn => self.leave(game, Then::Place(Place::Dawn), cx),
             Act::Seat(player) => {
@@ -967,10 +983,13 @@ impl Game {
     fn finish(&mut self, game: &GameStateBase, cx: &mut Context<App>) {
         let step = self.step(game).filter(|s| s.step.name != "Dawn");
         match (self.place.clone(), step) {
-            (Place::NewImp { .. }, _) => {
-                self.place = Place::Step;
-                self.next("Imp", cx);
-            }
+            (Place::Tell(step, _), _) => match self.next_tell(&step) {
+                Some(at) => self.place = Place::Tell(step, at),
+                None => {
+                    self.place = Place::Step;
+                    self.next(&step, cx);
+                }
+            },
             (Place::Step, Some(step)) => {
                 let name = step.step.name.clone();
                 self.leave(game, Then::Next(name), cx);
@@ -1000,10 +1019,10 @@ impl Game {
             requests.push(Request::new("/game/night/shown", body));
             self.change_draft(|d| d.recorded = Some(shown));
         }
-        // The new Imp is told before anything else.
-        let telling = self.new_imp().filter(|_| step.step.name == "Imp");
-        let then = match telling.filter(|_| !self.told_new_imp()) {
-            Some(new_imp) => Then::Place(new_imp),
+        // Whoever it changed is told before anything else.
+        let name = &step.step.name;
+        let then = match self.next_tell(name) {
+            Some(at) => Then::Place(Place::Tell(name.clone(), at)),
             None => then,
         };
         if requests.is_empty() {
@@ -1022,7 +1041,7 @@ impl Game {
             .collect()
     }
 
-    /// What a step's choice leads to, once: deaths, a new Imp, a moved reminder.
+    /// What a step's choice leads to, once: deaths, changes, a moved reminder.
     fn outcome(&mut self, game: &GameStateBase, step: &NightStepOut) -> Vec<Request> {
         let draft = self.draft(step);
         if draft.done {
@@ -1032,19 +1051,25 @@ impl Game {
         if turn.lacks_heir() {
             return Vec::new();
         }
-        let mut requests = Vec::new();
+        let mut requests: Vec<Request> = turn.changes.iter().map(change).collect();
         for (name, dies) in &turn.victims {
             if *dies {
-                let body = json!({ "name": name, "is_alive": false });
+                // The Zombuul's first death is only for show.
+                let shown = turn::player(game, name).is_some_and(turn::seems_to_die);
+                let body = json!({ "name": name, "is_alive": false, "secretly_alive": shown });
                 requests.push(Request::new("/players/set_alive", body));
             }
         }
-        if let Some(heir) = &turn.heir {
-            let body = json!({ "name": heir, "character": "Imp" });
-            requests.push(Request::new("/players/set_character", body));
+        if turn.exorcised {
+            // Dying of it ends it.
+            let healthy = turn::marked(game, step, "Poisoned").into_iter();
+            let source = turn::source(game, step).map(|p| &p.name);
+            let healthy = healthy.map(|name| reminder_on(name, "Poisoned", source));
+            requests
+                .extend(healthy.map(|body| Request::new("/players/remove_status_effect", body)));
         }
         if let (Picks::Handover(reminder), [to]) =
-            (Picks::of(step), picked(game, step, &draft).as_slice())
+            (Picks::of(game, step), picked(game, step, &draft).as_slice())
         {
             let had = turn::marked(game, step, reminder);
             if had != [*to] {
@@ -1054,10 +1079,11 @@ impl Game {
                 requests.push(Request::new("/players/add_status_effect", body(to)));
             }
         }
-        if !requests.is_empty() {
+        if !requests.is_empty() || !turn.tells.is_empty() {
             let draft = self.drafts.entry(step.step.name.clone()).or_default();
             draft.done = true;
             draft.heir = turn.heir;
+            draft.tells = turn.tells;
             draft.by = step.wake.first().cloned();
         }
         requests
@@ -1067,12 +1093,14 @@ impl Game {
         let Some(state) = self.state.clone() else {
             return;
         };
-        let all = &state.base.night_steps;
-        let Some(at) = all.iter().position(|s| s.step.name == from) else {
-            return;
-        };
-        let next = all[at + 1..].iter().find(|s| s.skip.is_none());
-        match next.map(|s| s.step.name.as_str()) {
+        // By the script's own order, as nobody may have that character now.
+        let order = turn::night_order(&state.base);
+        let after = order.iter().skip_while(|name| **name != from).skip(1);
+        let mut steps = after.filter_map(|name| {
+            let mut all = state.base.night_steps.iter();
+            all.find(|s| s.step.name == *name && s.skip.is_none())
+        });
+        match steps.next().map(|s| s.step.name.as_str()) {
             Some("Dawn") | None => self.place = Place::Dawn,
             Some(name) => self.go(name, cx),
         }
@@ -1102,7 +1130,7 @@ impl Game {
         let names: Vec<&str> = steps.iter().map(|s| s.step.name.as_str()).collect();
         let at = names.iter().position(|n| *n == game.current_night_step);
         match (&self.place, at) {
-            (Place::Dawn, _) | (Place::NewImp { .. }, _) => self.place = Place::Step,
+            (Place::Dawn, _) | (Place::Tell(..), _) => self.place = Place::Step,
             (Place::Step, Some(at)) if at > 0 => self.go(names[at - 1], cx),
             _ => {}
         }
@@ -1119,12 +1147,12 @@ impl Game {
         };
         let draft = self.draft(step);
         let turn = Turn::new(game, step, &draft);
-        if !turn.takes(&player.name) {
+        if !turn.takes(&player.name) || draft.done {
             return;
         }
-        let source = step.wake.first();
+        let source = turn::source(game, step).map(|p| &p.name);
         if let Some(mark) = turn.marks.iter().find(|m| m.active) {
-            let had = turn::marked(game, step, &mark.reminder);
+            let had = mark.on.iter().map(String::as_str).collect();
             let mut requests = move_reminder(&mark.reminder, had, player, source, 1);
             // Two marks of one step are never on the same player.
             let others = turn.marks.iter().filter(|m| m.reminder != mark.reminder);
@@ -1137,7 +1165,7 @@ impl Game {
             self.send("That choice", requests, Then::Nothing, cx);
             return;
         }
-        match Picks::of(step) {
+        match Picks::of(game, step) {
             Picks::None => {}
             Picks::Reminder(reminder, count) => {
                 let had = turn::marked(game, step, reminder);
@@ -1147,9 +1175,6 @@ impl Game {
             }
             picks => {
                 let count = picks.count();
-                if draft.done {
-                    return;
-                }
                 self.mark();
                 // With the Mayor spared, a tap says who dies instead. Tapping
                 // the Mayor again takes the whole attack back.
@@ -1200,6 +1225,15 @@ impl Game {
                 self.answer(game, turn::Answer::Character(name));
                 self.over = Over::Nothing;
             }
+            Over::Edit(Edit::Name) => {
+                self.mark();
+                self.change_draft(|d| {
+                    let same = d.named.as_ref() == Some(&name);
+                    d.named = (!same).then_some(name);
+                    d.dies.clear();
+                });
+                self.over = Over::Nothing;
+            }
             Over::Edit(Edit::Bluffs) => {
                 let mut bluffs: Vec<&str> =
                     game.demon_bluffs.iter().map(|b| b.name.as_str()).collect();
@@ -1221,6 +1255,49 @@ impl Game {
             }
             _ => {}
         }
+    }
+}
+
+/// The name of the draft for telling somebody what `step` did.
+fn telling(step: &str, at: usize) -> String {
+    format!("{step}, told {at}")
+}
+
+fn change(change: &Change) -> Request {
+    let side = |evil: &bool| if *evil { "evil" } else { "good" };
+    match change {
+        Change::Become {
+            who,
+            character,
+            evil,
+        } => Request::new(
+            "/players/set_character",
+            json!({ "name": who, "character": character, "alignment": side(evil) }),
+        ),
+        Change::Side { who, evil } => Request::new(
+            "/players/set_alignment",
+            json!({ "name": who, "alignment": side(evil) }),
+        ),
+        Change::Revive(who) => Request::new(
+            "/players/set_alive",
+            json!({ "name": who, "is_alive": true }),
+        ),
+        Change::Mark {
+            on,
+            reminder,
+            source,
+        } => Request::new(
+            "/players/add_status_effect",
+            reminder_on(on, reminder, Some(source)),
+        ),
+        Change::Unmark {
+            on,
+            reminder,
+            source,
+        } => Request::new(
+            "/players/remove_status_effect",
+            reminder_on(on, reminder, Some(source)),
+        ),
     }
 }
 

@@ -22,7 +22,7 @@ use super::theme::{
     self, BRIGHT, BUTTON_OFF, GOLD, MUTED, RED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, headline,
     in_rows, label, line, prose, title, u,
 };
-use super::turn::{self, Edit, Turn, picked, polish, short};
+use super::turn::{self, Edit, Turn, list, picked, polish, short};
 use super::{Act, App};
 
 /// How long the hand takes to reach the next player.
@@ -154,6 +154,7 @@ impl App {
         let draft = play.current_draft(game);
         let editing = match play.over {
             Over::Edit(edit) if turn.edit == Some(edit) => Some(edit),
+            Over::Edit(Edit::Name) if turn.naming.is_some() => Some(Edit::Name),
             _ => None,
         };
         let at_step = play.place == Place::Step;
@@ -275,11 +276,11 @@ impl App {
                 act: Act::Go(name.clone()),
                 now: here,
             });
-            if name == "Imp" && play.new_imp().is_some() {
+            for (at, tell) in play.tells(name).iter().enumerate() {
                 stops.push(Stop {
-                    text: "New Imp".into(),
-                    act: Act::GoToNewImp,
-                    now: matches!(play.place, Place::NewImp { .. }),
+                    text: tell.who.clone(),
+                    act: Act::Tell(name.clone(), at),
+                    now: play.place == Place::Tell(name.clone(), at),
                 });
             }
         }
@@ -459,6 +460,9 @@ impl App {
 
         // With the marks on show, who is on the card has been said.
         let chosen = turn.chosen.as_ref().filter(|_| !(marked && turn.must_show));
+        let mut effect = turn.effect.clone();
+        // It follows from the character as well, so it comes after that.
+        let named = turn.naming.is_some().then(|| effect.take()).flatten();
         let chosen = chosen.map(|(heading, text)| {
             let size = fit(text, 32., SIDE, window).max(23.);
             div()
@@ -466,12 +470,42 @@ impl App {
                 .flex_col()
                 .child(label(heading.clone(), 18., MUTED))
                 .child(prose(text.clone(), size, WHITE))
-                .children(turn.effect.clone().map(|e| prose(e, 21., TEXT).mt(u(4.))))
+                .children(effect.map(|e| prose(e, 21., TEXT).mt(u(4.))))
         });
         let side = match turn.marks_last {
             true => side.children(chosen).children(marks),
             false => side.children(marks).children(chosen),
         };
+        let side = side.children(turn.naming.as_ref().map(|naming| {
+            let (name, color) = match (&naming.on, naming.needed) {
+                (Some(name), _) => (name.clone(), WHITE),
+                (None, true) => ("Not chosen yet".into(), GOLD),
+                (None, false) => ("No one".into(), WHITE),
+            };
+            let does = match (editing, &naming.on) {
+                (Some(Edit::Name), _) => "Close",
+                (_, Some(_)) => "Change",
+                (_, None) => "Choose",
+            };
+            let size = fit(&name, 32., 300., window).max(23.);
+            let button = self.button(Act::Edit(Edit::Name)).h(u(60.)).px(u(20.));
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .child(
+                            div()
+                                .child(label(naming.label, 18., MUTED))
+                                .child(prose(name, size, color)),
+                        )
+                        .child(button.child(label(does, 19., TEXT))),
+                )
+                .children(named.map(|e| prose(e, 21., TEXT).mt(u(4.))))
+        }));
 
         let chosen = turn.chosen.as_ref().map(|(_, text)| text);
         let fate = |(name, dies): &(String, bool), alone: bool| {
@@ -577,8 +611,8 @@ impl App {
                 .child(label(
                     match (editing.is_some(), turn.faces.is_empty()) {
                         (true, _) => "Close",
-                        (false, true) if edit == Edit::Character => "Choose the character",
-                        (false, true) => "Choose three bluffs",
+                        (false, true) if edit == Edit::Bluffs => "Choose three bluffs",
+                        (false, true) => "Choose the character",
                         _ => "Change",
                     },
                     19.,
@@ -602,12 +636,13 @@ impl App {
     }
 
     fn render_answers(&self, turn: &Turn) -> Div {
-        let rows = turn.choices.chunks(if turn.choices.len() > 4 {
-            4
-        } else {
-            4.min(turn.choices.len())
+        let count = turn.choices.len();
+        let rows = turn.choices.chunks(match count {
+            5 | 6 => 3,
+            _ => count.min(4),
         });
-        let tall = turn.choices.len() <= 4;
+        let tall = count <= 4;
+        let notes = turn.choices.iter().any(|c| !c.note.is_empty());
         div()
             .flex()
             .flex_col()
@@ -634,7 +669,9 @@ impl App {
                                         .h(u(height + 14.))
                                 })),
                         )
-                        .child(label(choice.note, 18., color).mt(u(if tall { 14. } else { 4. })))
+                        .children(notes.then(|| {
+                            label(choice.note, 18., color).mt(u(if tall { 14. } else { 4. }))
+                        }))
                 }))
             }))
     }
@@ -663,16 +700,18 @@ impl App {
                 _ => format!("Next: {name}"),
             }
         });
-        let next = match play.new_imp() {
-            Some(Place::NewImp { new, .. })
-                if game.current_night_step == "Imp"
-                    && play.place == Place::Step
-                    && !play.told_new_imp() =>
-            {
-                Some(format!("Next: {new}, the new Imp"))
-            }
-            _ => next,
+        let step = &game.current_night_step;
+        let tells = if draft.done || play.place != Place::Step {
+            play.tells(step)
+        } else {
+            &turn.tells
         };
+        let told = match (draft.done, &play.place) {
+            (false, Place::Step) => Some(0),
+            _ => play.next_tell(step),
+        };
+        let told = told.and_then(|at| tells.get(at));
+        let next = told.map(|tell| format!("Next: {}", tell.who)).or(next);
         let show = turn.next_face(draft).is_some();
         let (text, note) = if dawn {
             (format!("Begin day {}", game.day_number + 1), None)
@@ -735,11 +774,19 @@ impl App {
                 "Tap a character to add it or take it out.".into(),
             ),
             Edit::Character => ("What the card says", turn.truth.clone().unwrap_or_default()),
+            Edit::Name => (
+                turn.naming.as_ref().map_or("", |naming| naming.label),
+                format!("Tap the character {} points at.", list(&turn.wake)),
+            ),
         };
         let bluffs = game.demon_bluffs.iter().map(|b| b.name.clone());
         let on: Vec<String> = match edit {
             Edit::Bluffs => bluffs.collect(),
             Edit::Character => turn.character.clone().into_iter().collect(),
+            Edit::Name => {
+                let naming = turn.naming.iter();
+                naming.filter_map(|naming| naming.on.clone()).collect()
+            }
         };
         const CELL: Cell = Cell {
             width: 140.,
@@ -748,7 +795,11 @@ impl App {
             text: 17.,
         };
         let choices = turn::characters(game, edit);
-        let fits = |c: &&CharacterOut| turn.kind.is_none_or(|kind| c.category == kind);
+        let good_only = edit == Edit::Name && turn.naming.as_ref().is_some_and(|n| n.good_only);
+        let fits = |c: &&CharacterOut| {
+            turn.kind.is_none_or(|kind| c.category == kind)
+                && !(good_only && turn::is_evil_character(c))
+        };
         let choices: Vec<Div> = choices
             .iter()
             .filter(fits)

@@ -192,7 +192,14 @@ impl GameState {
 
     /// Why a player's ability may not work: each drunk or poisoned reminder,
     /// being the Drunk, or a Minstrel's day. The Barista overrides them all.
+    /// A reminder from someone who is drunk or poisoned themself does nothing.
     pub fn impairments(&self, player: &PlayerState) -> Vec<String> {
+        self.impairments_seen_from(player, &mut vec![player.id])
+    }
+
+    /// The same, but nothing from those already being asked about counts. So
+    /// two players who impair each other are both impaired.
+    fn impairments_seen_from(&self, player: &PlayerState, seen: &mut Vec<PlayerId>) -> Vec<String> {
         if player.has_effect("Sober & Healthy") {
             return Vec::new();
         }
@@ -207,6 +214,10 @@ impl GameState {
                 e if e.starts_with("Drunk") => "drunk",
                 _ => continue,
             };
+            let own = effect.source == Some(player.id);
+            if !own && !self.is_sober(effect.source, seen) {
+                continue;
+            }
             let by = effect
                 .source
                 .filter(|id| *id != player.id)
@@ -225,6 +236,31 @@ impl GameState {
             reasons.push(format!("{name} is drunk (from the Minstrel)"));
         }
         reasons
+    }
+
+    /// Whether a reminder's source is neither drunk nor poisoned.
+    fn is_sober(&self, source: Option<PlayerId>, seen: &mut Vec<PlayerId>) -> bool {
+        let Some(source) = self.players.iter().find(|p| Some(p.id) == source) else {
+            return true;
+        };
+        if seen.contains(&source.id) {
+            return false;
+        }
+        seen.push(source.id);
+        let sober = self.impairments_seen_from(source, seen).is_empty();
+        seen.pop();
+        sober
+    }
+
+    /// Whether the Exorcist chose this Demon tonight, so they don't wake.
+    fn is_exorcised(&self, player: &PlayerState) -> bool {
+        self.true_category(player) == Some(CharacterType::Demon)
+            && player.status_effects.iter().any(|e| {
+                let source = self.players.iter().find(|p| Some(p.id) == e.source);
+                e.name == "Chosen"
+                    && source
+                        .is_some_and(|p| p.acts_as("Exorcist") && self.impairments(p).is_empty())
+            })
     }
 
     /// Whether a player's ability works right now.
@@ -466,6 +502,22 @@ impl GameState {
         if spent && plan.skip.is_none() {
             let who: Vec<&str> = holders.iter().map(|p| p.name.as_str()).collect();
             plan.skip = Some(format!("No ability left: {}", list(&who)));
+        }
+        let exorcised = step.wakes == Wakes::Holder
+            && !holders.is_empty()
+            && holders.iter().all(|p| self.is_exorcised(p));
+        if exorcised {
+            wake.clear();
+            // Whoever the Pukka poisoned last night still dies.
+            let owes = holders.iter().any(|holder| {
+                let mut effects = self.players.iter().flat_map(|p| &p.status_effects);
+                holder.acts_as("Pukka")
+                    && effects.any(|e| e.name == "Poisoned" && e.source == Some(holder.id))
+            });
+            if !owes && plan.skip.is_none() {
+                let who: Vec<&str> = holders.iter().map(|p| p.name.as_str()).collect();
+                plan.skip = Some(format!("The Exorcist chose {}", list(&who)));
+            }
         }
         if plan.skip.is_some() {
             plan.missing = None;

@@ -6,11 +6,16 @@ use deaths_door::alignment::Alignment;
 use deaths_door::character::CharacterOut;
 use deaths_door::character_type::CharacterType;
 use deaths_door::night_info::{CardContent, Honesty, NightCard, NightStepOut};
-use deaths_door::player::PlayerOut;
+use deaths_door::player::{DeathCause, PlayerOut};
 use deaths_door::routes::game::GameStateBase;
 use deaths_door::scripts::get_script_by_name;
 use deaths_door::status_effect::PlayerId;
 use serde::{Deserialize, Serialize};
+
+mod after;
+
+pub use after::{Change, Naming, Tell, source};
+use after::{category, goon, is_charged, is_exorcised};
 
 /// What the storyteller has done at a step and the server doesn't hold.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +30,12 @@ pub struct Draft {
     pub by: Option<String>,
     /// Who becomes the Imp after they chose themselves.
     pub heir: Option<String>,
+    /// The character that was chosen, by those who choose one.
+    #[serde(default)]
+    pub named: Option<String>,
+    /// Who has to hear of what happened.
+    #[serde(default)]
+    pub tells: Vec<Tell>,
     /// The answer to give, and what it answered. Dropped when that changes.
     pub answer: Option<(String, Answer)>,
     /// The reminder the next tapped player gets.
@@ -62,15 +73,19 @@ pub enum Picks<'a> {
 }
 
 impl<'a> Picks<'a> {
-    pub fn of(step: &'a NightStepOut) -> Self {
-        let count = step.step.choose as usize;
+    pub fn of(game: &GameStateBase, step: &'a NightStepOut) -> Self {
+        let count = match step.step.name.as_str() {
+            "Po" if !is_charged(game, step) => 1,
+            _ if is_exorcised(step) => 0,
+            _ => step.step.choose as usize,
+        };
         let has = |name: &str| step.reminders.iter().find(|r| *r == name);
         let by_name = match step.step.name.as_str() {
             _ if count == 0 => Some(Self::None),
             // The one poisoned the night before dies.
             "Pukka" => has("Poisoned").map(|r| Self::Handover(r)),
-            // They can't choose the same player two nights running.
-            "Exorcist" => has("Chosen").map(|r| Self::Handover(r)),
+            "Exorcist" => has("Chosen").map(|r| Self::Reminder(r, 1)),
+            "Devil's Advocate" => has("Survives Execution").map(|r| Self::Reminder(r, 1)),
             "Innkeeper" => has("Safe").map(|r| Self::Reminder(r, count)),
             // Their reminder isn't, or needn't be, for whoever they choose.
             "Gambler" | "Snake Charmer" | "Sailor" | "Professor" => Some(Self::Noted(count)),
@@ -149,7 +164,10 @@ pub enum Face {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Bluffs,
+    /// What the card says.
     Character,
+    /// The character somebody chooses.
+    Name,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -174,6 +192,11 @@ pub struct Turn {
     /// Who could become the Imp, and who will.
     pub heirs: Vec<String>,
     pub heir: Option<String>,
+    /// The character they choose.
+    pub naming: Option<Naming>,
+    /// What else happens when the step ends, and who is told of it.
+    pub changes: Vec<Change>,
+    pub tells: Vec<Tell>,
     pub marks: Vec<Mark>,
     /// The marks depend on who was chosen, so they come after.
     pub marks_last: bool,
@@ -195,6 +218,8 @@ pub struct Turn {
     pub record: Option<String>,
     /// Something is still to be chosen.
     pub waiting: bool,
+    /// The Exorcist kept them asleep, and only last night's victim dies.
+    pub exorcised: bool,
 }
 
 pub fn list(names: &[impl AsRef<str>]) -> String {
@@ -268,6 +293,26 @@ pub fn is_evil_character(character: &CharacterOut) -> bool {
     character.alignment == Alignment::Evil
 }
 
+/// Whether dying now is only for show: a Zombuul's first time.
+pub fn seems_to_die(player: &PlayerOut) -> bool {
+    player.is_alive
+        && player.true_character == "Zombuul"
+        && player.impairments.is_empty()
+        && !player.status_effects.iter().any(|e| e == "No Ability")
+}
+
+/// Every step tonight could have on this script, in order.
+pub fn night_order(game: &GameStateBase) -> Vec<&'static str> {
+    let Some(script) = get_script_by_name(&game.script_name) else {
+        return Vec::new();
+    };
+    let steps = match game.is_first_night {
+        true => &script.first_night_steps,
+        false => &script.other_night_steps,
+    };
+    steps.iter().map(|step| step.name.as_str()).collect()
+}
+
 /// Any character of the game's script.
 pub fn character(game: &GameStateBase, name: &str) -> Option<CharacterOut> {
     let script = get_script_by_name(&game.script_name)?;
@@ -287,6 +332,10 @@ pub fn characters(game: &GameStateBase, edit: Edit) -> Vec<CharacterOut> {
     let all = script.characters.iter();
     match edit {
         Edit::Character => all.map(|c| c.to_out()).collect(),
+        Edit::Name => {
+            let dealt = all.filter(|c| c.is_dealt());
+            dealt.map(|c| c.to_out()).collect()
+        }
         Edit::Bluffs => all
             .filter(|c| c.is_dealt())
             .map(|c| c.to_out())
@@ -320,10 +369,11 @@ pub fn label(step: &NightStepOut, draft: &Draft) -> String {
 
 /// Who has `reminder` from this step's own player.
 pub fn marked<'a>(game: &'a GameStateBase, step: &NightStepOut, reminder: &str) -> Vec<&'a str> {
+    let own = after::source(game, step);
     let ours = |source: &Option<String>| {
-        source
-            .as_ref()
-            .is_none_or(|source| step.wake.is_empty() || step.wake.contains(source))
+        source.as_ref().is_none_or(|source| {
+            own.is_none_or(|own| own.name == *source) || step.wake.contains(source)
+        })
     };
     game.players
         .iter()
@@ -338,7 +388,7 @@ pub fn marked<'a>(game: &'a GameStateBase, step: &NightStepOut, reminder: &str) 
 
 /// Everyone chosen at this step, in seating order.
 pub fn picked<'a>(game: &'a GameStateBase, step: &NightStepOut, draft: &Draft) -> Vec<&'a str> {
-    match Picks::of(step) {
+    match Picks::of(game, step) {
         Picks::Reminder(reminder, _) => marked(game, step, reminder),
         _ => {
             let on = |p: &&PlayerOut| draft.picks.contains(&p.id);
@@ -348,28 +398,31 @@ pub fn picked<'a>(game: &'a GameStateBase, step: &NightStepOut, draft: &Draft) -
     }
 }
 
-/// Whether an attack on `target` would kill, and what stops it or might. Nobody
-/// may be behind it, as with the Gossip.
+/// What an attack on `target` would do. Nobody may be behind it, as when a
+/// Gambler guesses wrong.
 fn attack(
     game: &GameStateBase,
     step: &NightStepOut,
     attacker: Option<&PlayerOut>,
     target: &PlayerOut,
-) -> (bool, String) {
+) -> Fate {
     let name = &target.name;
-    if !target.is_alive {
-        return (false, format!("{name} is already dead."));
+    if !target.is_alive && !target.secretly_alive {
+        return Fate::survives(format!("{name} is already dead."));
     }
     if let Some(attacker) = attacker.filter(|a| !a.impairments.is_empty()) {
         let state = impaired(attacker).to_lowercase();
         let survives = format!("{} is {state}, so {name} survives.", attacker.name);
-        return (false, survives);
+        return Fate::survives(survives);
     }
     // Nothing stops the Assassin.
     if step.step.name == "Assassin" {
-        return (true, String::new());
+        return Fate::dies();
     }
-    let demon = attacker.is_some_and(|a| a.character.category == CharacterType::Demon);
+    if step.step.name == "Moonchild" && is_evil(target) {
+        return Fate::survives(format!("{name} is evil, so they survive."));
+    }
+    let demon = attacker.and_then(|a| category(game, a)) == Some(CharacterType::Demon);
     let protected = target.reminders.iter().any(|reminder| {
         let source = reminder.source.as_deref().and_then(|s| player(game, s));
         let able = source.is_none_or(|p| p.impairments.is_empty());
@@ -378,7 +431,7 @@ fn attack(
         reminder.name == "Safe" && able && from_this
     });
     if protected {
-        return (false, format!("{name} is protected, so they survive."));
+        return Fate::survives(format!("{name} is protected, so they survive."));
     }
     let tea_lady = game.players.iter().find(|p| {
         let mut neighbours = p.living_neighbors.iter();
@@ -389,31 +442,61 @@ fn attack(
             && neighbours.all(|n| player(game, n).is_some_and(|n| !is_evil(n)))
     });
     if let Some(lady) = tea_lady {
-        let survives = format!(
+        return Fate::survives(format!(
             "{name} sits by {}, the Tea Lady, so they survive.",
             lady.name
-        );
-        return (false, survives);
+        ));
     }
     let role = target.true_character.as_str();
-    let survives = |why: &str| {
-        (
-            false,
-            format!("{name} is the {role}, {why}so they survive."),
-        )
-    };
+    let survives =
+        |why: &str| Fate::survives(format!("{name} is the {role}, {why}so they survive."));
     match role {
-        _ if !target.impairments.is_empty() => (true, String::new()),
+        _ if !target.impairments.is_empty() => Fate::dies(),
         "Soldier" if demon => survives(""),
         "Sailor" => survives(""),
-        "Fool" if !target.status_effects.iter().any(|e| e == "No Ability") => {
-            survives("and has not died before, ")
+        "Fool" if !target.status_effects.iter().any(|e| e == "No Ability") => Fate {
+            spends: true,
+            ..survives("and has not died before, ")
+        },
+        "Zombuul" => Fate {
+            why: match target.is_alive {
+                true => format!("{name} is the Zombuul, and only seems to die."),
+                false => format!("{name} only seemed dead, and dies now."),
+            },
+            ..Fate::dies()
+        },
+        "Mayor" => Fate {
+            why: format!("{name} is the Mayor, so someone else may die instead."),
+            ..Fate::dies()
+        },
+        _ => Fate::dies(),
+    }
+}
+
+/// What comes of an attack.
+struct Fate {
+    dies: bool,
+    /// What stops it, or might.
+    why: String,
+    /// It would use up their ability, as the Fool's.
+    spends: bool,
+}
+
+impl Fate {
+    fn dies() -> Self {
+        Self {
+            dies: true,
+            why: String::new(),
+            spends: false,
         }
-        "Mayor" => (
-            true,
-            format!("{name} is the Mayor, so someone else may die instead."),
-        ),
-        _ => (true, String::new()),
+    }
+
+    fn survives(why: String) -> Self {
+        Self {
+            dies: false,
+            why,
+            spends: false,
+        }
     }
 }
 
@@ -449,14 +532,17 @@ fn impaired(player: &PlayerOut) -> &'static str {
 /// What to say and do, for the steps worth better words than the rulebook's.
 fn ask(game: &GameStateBase, step: &NightStepOut, wake: &[String]) -> String {
     let who = list(wake);
-    let of = |category| {
+    let of = |kind| {
         let players = game.players.iter();
         let names = players
-            .filter(|p| p.character.category == category)
+            .filter(|p| category(game, p) == Some(kind))
             .map(|p| p.name.as_str());
         list(&names.collect::<Vec<_>>())
     };
     match step.step.name.as_str() {
+        "Pukka" if is_exorcised(step) => {
+            "The Exorcist chose the Pukka, so nobody wakes. Whoever was poisoned still dies.".into()
+        }
         "Dusk" => "Check that all eyes are closed. Start when the room is quiet.".into(),
         // Everything below names whoever wakes.
         _ if wake.is_empty() => polish(&step.step.description),
@@ -478,7 +564,79 @@ fn ask(game: &GameStateBase, step: &NightStepOut, wake: &[String]) -> String {
         "Poisoner" => format!("Wake {who}. They point at one player to poison."),
         "Monk" => format!("Wake {who}. They point at one player to protect."),
         "Butler" => format!("Wake {who}. They point at their master for tomorrow."),
-        "Imp" => format!("Wake {who}. They point at one player to kill."),
+        "Imp" | "Fang Gu" | "No Dashii" | "Vigormortis" | "Vortox" | "Zombuul" | "Godfather" => {
+            format!("Wake {who}. They point at one player to kill.")
+        }
+        "Po" if is_charged(game, step) => {
+            format!("Wake {who}. They chose nobody last time, so they point at three to kill.")
+        }
+        "Po" => format!("Wake {who}. They may point at one player to kill."),
+        "Shabaloth" => format!("Wake {who}. They point at two players to kill."),
+        "Pukka" => {
+            format!("Wake {who}. They point at one player to poison. Last night’s victim dies.")
+        }
+        "Assassin" => {
+            format!(
+                "Wake {who}. Once per game they may point at a player, who dies whatever protects them."
+            )
+        }
+        "Professor" => {
+            format!(
+                "Wake {who}. Once per game they may point at a dead player. A Townsfolk lives again."
+            )
+        }
+        "Courtier" => {
+            format!("Wake {who}. Once per game they may point at a character to make drunk.")
+        }
+        "Philosopher" => {
+            format!(
+                "Wake {who}. Once per game they may point at a good character, to have that ability."
+            )
+        }
+        "Seamstress" => {
+            format!(
+                "Wake {who}. Once per game they may point at two players. Nod if they are on the same side."
+            )
+        }
+        "Cerenovus" => {
+            format!(
+                "Wake {who}. They point at a player, and at the good character that player is mad they are."
+            )
+        }
+        "Pit-Hag" => {
+            format!("Wake {who}. They point at a player, and at the character to turn them into.")
+        }
+        "Gambler" => format!("Wake {who}. They point at a player and guess their character."),
+        "Barber" => {
+            format!(
+                "The Barber died. Wake {who}, who may point at two players to swap their characters."
+            )
+        }
+        "Exorcist" => {
+            format!(
+                "Wake {who}. They point at one player. If it is the Demon, the Demon sleeps tonight."
+            )
+        }
+        "Devil's Advocate" => {
+            format!("Wake {who}. They point at one player, who survives being executed tomorrow.")
+        }
+        "Witch" => {
+            format!("Wake {who}. They point at one player, who dies if they nominate tomorrow.")
+        }
+        "Snake Charmer" => {
+            format!("Wake {who}. They point at one player. If it is the Demon, the two swap.")
+        }
+        "Sailor" => {
+            format!("Wake {who}. They point at one player. One of the two is drunk until dusk.")
+        }
+        "Innkeeper" => {
+            format!("Wake {who}. They point at two players to protect. One of them is drunk.")
+        }
+        "Chambermaid" => {
+            format!(
+                "Wake {who}. They point at two players. Hold up fingers for how many wake tonight."
+            )
+        }
         "Washerwoman" | "Librarian" | "Investigator" => {
             format!("Wake {who}. Show them two players and one character.")
         }
@@ -491,6 +649,13 @@ fn ask(game: &GameStateBase, step: &NightStepOut, wake: &[String]) -> String {
         "Ravenkeeper" => format!("{who} died tonight. Wake them to point at one player."),
         "Spy" => format!("Wake {who}. Show them the Grimoire for as long as they need."),
         "Scarlet Woman" => format!("Wake {who}. Show them what they are now."),
+        "Lunatic" => {
+            let believed = player(game, &wake[0]).map(|p| p.character.name.as_str());
+            let believed = believed.unwrap_or("Demon");
+            format!(
+                "Wake {who} as if they were the {believed}. Whoever they choose, the Demon learns of it."
+            )
+        }
         name => {
             let text = polish(&step.step.description);
             // "The Witch points to a player" is Priya tonight.
@@ -511,18 +676,23 @@ fn barred(
     picked: &[&str],
 ) -> Vec<String> {
     let own = |p: &PlayerOut| wake.contains(&p.name);
-    let before = match Picks::of(step) {
-        Picks::Handover(reminder) => marked(game, step, reminder),
-        _ => Vec::new(),
-    };
+    // Not the same player two nights running.
+    let before = marked(game, step, "Chosen Last Night");
     let bars = |p: &&PlayerOut| match step.step.name.as_str() {
         "Monk" | "Butler" | "Seamstress" => own(p),
         "Dreamer" => own(p) || p.character.category == CharacterType::Traveler,
         "Chambermaid" => own(p) || !p.is_alive,
-        "Sailor" | "Snake Charmer" | "Devil's Advocate" => !p.is_alive,
+        "Sailor" | "Snake Charmer" => !p.is_alive,
+        "Devil's Advocate" => !p.is_alive || before.contains(&p.name.as_str()),
         "Professor" => p.is_alive,
-        // Not the same player two nights running.
         "Exorcist" => before.contains(&p.name.as_str()),
+        // Any Demon but the one choosing.
+        "Barber" => {
+            let kind = category(game, p);
+            kind.is_none_or(|kind| kind == CharacterType::Traveler)
+                || (kind == Some(CharacterType::Demon) && !own(p))
+        }
+        "Pit-Hag" => p.character.category == CharacterType::Traveler,
         _ => false,
     };
     let players = game.players.iter().filter(bars);
@@ -592,19 +762,30 @@ fn who_can(
 }
 
 /// Whether they may choose nobody, and that is the end of it.
-fn may_decline(step: &NightStepOut) -> bool {
-    let may = ["Assassin", "Gossip", "Po", "Professor", "Seamstress"];
-    may.contains(&step.step.name.as_str())
+fn may_decline(game: &GameStateBase, step: &NightStepOut) -> bool {
+    let may = [
+        "Assassin",
+        "Barber",
+        "Gossip",
+        "Moonchild",
+        "Professor",
+        "Seamstress",
+    ];
+    let name = step.step.name.as_str();
+    may.contains(&name) || (name == "Po" && !is_charged(game, step))
 }
 
-fn pick_label(step: &NightStepOut) -> &'static str {
+fn pick_label(game: &GameStateBase, step: &NightStepOut) -> &'static str {
     match step.step.name.as_str() {
         "Poisoner" => "Poisoned tonight and tomorrow",
         "Monk" => "Safe from the Demon",
         "Butler" => "Master",
         "Ravenkeeper" => "Learns the character of",
         "Pukka" => "Poisoned now",
-        _ if matches!(Picks::of(step), Picks::Attack(_)) => "Attacked",
+        "Moonchild" => "Chose, on learning of their death",
+        "Gossip" => "Dies, if what they said was true",
+        "Barber" => "Swap characters",
+        _ if matches!(Picks::of(game, step), Picks::Attack(_)) => "Attacked",
         _ => "Chosen",
     }
 }
@@ -619,7 +800,7 @@ impl Turn {
             [only] => player(game, only),
             _ => None,
         };
-        let picks = Picks::of(step);
+        let picks = Picks::of(game, step);
         let picked = picked(game, step, draft);
         let mut turn = Self {
             title: match holder {
@@ -648,30 +829,25 @@ impl Turn {
         }
 
         if picks.count() > 0 {
-            // The Po usually attacks one player, and sometimes three.
-            let least = if step.step.name == "Po" {
-                1
-            } else {
-                picks.count()
+            let how_many = match picks.count() {
+                1 => "a player",
+                2 => "two players",
+                _ => "three players",
             };
-            let how_many = match (least, picks.count()) {
-                (1, 1) => "a player",
-                (2, 2) => "two players",
-                _ => "one player, or three,",
-            };
+            let may_decline = may_decline(game, step);
             let text = if picked.is_empty() {
-                let if_any = if may_decline(step) { ", or nobody" } else { "" };
+                let if_any = if may_decline { ", or nobody" } else { "" };
                 format!("Tap {how_many}{if_any}")
             } else {
                 list(&picked)
             };
-            turn.chosen = Some((pick_label(step).into(), text));
+            turn.chosen = Some((pick_label(game, step).into(), text));
             if !draft.done {
                 turn.barred = barred(game, step, wake, &picked);
             }
             // Choosing nobody is an answer for those who may.
-            let declined = picked.is_empty() && may_decline(step);
-            turn.waiting = picked.len() < least && !declined;
+            let declined = picked.is_empty() && may_decline;
+            turn.waiting = picked.len() < picks.count() && !declined;
         }
         let before = match picks {
             Picks::Handover(reminder) if !draft.done => marked(game, step, reminder),
@@ -679,42 +855,32 @@ impl Turn {
         };
         match (picks, step.step.name.as_str()) {
             _ if draft.done => turn.effect = Some("This is done. Undo to change it.".into()),
-            (Picks::Attack(_), _) => turn.attack(game, step, holder, &picked, draft),
+            (Picks::Attack(_), _) => {
+                // With nobody awake it is still somebody's doing.
+                let attacker = holder.or(after::source(game, step));
+                turn.attack(game, step, attacker, &picked, draft);
+            }
             (Picks::Handover(_), "Pukka") if !picked.is_empty() => {
                 turn.attack(game, step, holder, &before, draft);
             }
-            (Picks::Handover(_), "Exorcist") if !before.is_empty() => {
-                turn.effect = Some(format!("Last time: {}.", list(&before)));
+            _ if is_exorcised(step) => {
+                let before = marked(game, step, "Poisoned");
+                turn.exorcised = true;
+                turn.chosen = Some(("Poisoned last night".into(), list(&before)));
+                turn.attack(game, step, after::source(game, step), &before, draft);
             }
-            (_, "Snake Charmer") => {
-                let demon = picked.iter().filter_map(|n| player(game, n));
-                let mut demon = demon.filter(|p| p.character.category == CharacterType::Demon);
-                turn.effect = demon.next().map(|demon| {
-                    format!(
-                        "{} is the Demon, so they swap characters and sides.",
-                        demon.name
-                    )
-                });
-            }
-            (_, "Professor") => {
-                let chosen = picked.first().and_then(|name| player(game, name));
-                turn.effect = chosen.map(|p| {
-                    // The Drunk is an Outsider, whoever they think they are.
-                    let townsfolk = p.character.category == CharacterType::Townsfolk
-                        && p.true_character == p.character.name;
-                    match (p.is_alive, townsfolk) {
-                        (true, _) => format!("{} is alive.", p.name),
-                        (false, true) => format!(
-                            "{} is a Townsfolk, so they live again. Hold their name to set them to Alive.",
-                            p.name
-                        ),
-                        (false, false) => format!("{} isn’t a Townsfolk, so they stay dead.", p.name),
-                    }
-                });
+            (_, "Exorcist" | "Devil's Advocate") => {
+                let before = marked(game, step, "Chosen Last Night");
+                let before = Some(before).filter(|b| !b.is_empty());
+                turn.effect = before.map(|b| format!("Last night: {}.", list(&b)));
             }
             _ => {}
         }
         turn.set_up(game, step, holder, &picked, draft);
+        if !draft.done {
+            turn.follow(game, step, holder, &picked, draft);
+        }
+        turn.pass_on_the_lunatic(game, holder);
         // The new Imp has a screen of their own; this one is still the old Imp's.
         let theirs = |card: &&NightCard| {
             let new = matches!(card.truth, CardContent::NewCharacter { .. });
@@ -742,6 +908,7 @@ impl Turn {
             // Said once is enough.
             turn.leeway = None;
         }
+        turn.warn_of_the_absent(game, step);
         turn.deny_outsiders(step, holder, draft);
         let denied = turn.choices.iter().any(|c| c.on) && step.cards.is_empty();
         if let Some(missing) = step.missing.as_ref().filter(|_| !denied) {
@@ -775,21 +942,6 @@ impl Turn {
     /// Whether moving on now would leave out what the choice itself calls for.
     pub fn is_stuck(&self) -> bool {
         self.instead.as_ref().is_some_and(|i| i.on.is_none())
-    }
-
-    /// The Imp who chose themselves passed it on.
-    pub fn new_imp(game: &GameStateBase, old: &str, new: &str) -> Self {
-        let imp = character(game, "Imp");
-        Self {
-            title: new.into(),
-            sub: "Now the Imp".into(),
-            role: Some("Imp".into()),
-            wake: vec![new.into()],
-            ask: format!("Put {old} to sleep. {new} is the Imp now, so wake {new} and show them."),
-            faces: imp.map(now_the).into_iter().collect(),
-            must_show: true,
-            ..Self::default()
-        }
     }
 
     /// Before the town wakes. `unfinished` are steps without their choice.
@@ -834,40 +986,52 @@ impl Turn {
         targets: &[&str],
         draft: &Draft,
     ) {
+        // Choosing the Goon makes them drunk before anything else.
+        let goon = goon(game, step, attacker, &picked(game, step, draft));
         let targets = || targets.iter().filter_map(|n| player(game, n));
+        let fate = |target: &PlayerOut| match goon {
+            Some(_) => Fate::survives(String::new()),
+            _ => attack(game, step, attacker, target),
+        };
         let mut notes = Vec::new();
         for target in targets() {
-            let (likely, why) = attack(game, step, attacker, target);
-            notes.push(why);
-            if target.is_alive {
+            let fate = fate(target);
+            notes.push(fate.why);
+            if target.is_alive || target.secretly_alive {
                 let decided = draft.dies.iter().find(|(name, _)| *name == target.name);
-                let dies = decided.map_or(likely, |(_, dies)| *dies);
+                let dies = decided.map_or(fate.dies, |(_, dies)| *dies);
                 self.victims.push((target.name.clone(), dies));
+                if fate.spends && !dies {
+                    self.changes.push(after::spend(target));
+                }
             }
         }
         let spared = targets().any(|target| {
             // Drunk or poisoned, they just die, or don't if the storyteller says so.
             let able = target.is_alive && target.impairments.is_empty();
             able && target.true_character == "Mayor"
-                && attack(game, step, attacker, target).0
+                && fate(target).dies
                 && self.victims.contains(&(target.name.clone(), false))
         });
         if spared {
             let mut players = game.players.iter();
             let other = players.find(|p| draft.instead == Some(p.id));
-            let fate = other.map(|other| attack(game, step, attacker, other));
-            if let (Some(other), Some((likely, _))) = (other, &fate)
+            let fate = other.map(&fate);
+            if let (Some(other), Some(fate)) = (other, &fate)
                 && other.is_alive
             {
                 let mut decided = draft.dies.iter();
                 let decided = decided.find(|(name, _)| *name == other.name);
-                let dies = decided.map_or(*likely, |(_, dies)| *dies);
+                let dies = decided.map_or(fate.dies, |(_, dies)| *dies);
                 self.victims.push((other.name.clone(), dies));
+                if fate.spends && !dies {
+                    self.changes.push(after::spend(other));
+                }
             }
             self.waiting |= other.is_none();
             self.instead = Some(Instead {
                 on: other.map(|other| other.name.clone()),
-                effect: fate.map(|(_, why)| why).filter(|why| !why.is_empty()),
+                effect: fate.map(|fate| fate.why).filter(|why| !why.is_empty()),
             });
         }
         notes.retain(|note| !note.is_empty());
@@ -886,9 +1050,41 @@ impl Turn {
                 _ => None,
             };
             self.waiting |= self.heir.is_none() && !self.heirs.is_empty();
+            if let Some(heir) = self.heir.as_ref().and_then(|name| player(game, name)) {
+                let evil = is_evil(heir);
+                self.changes.push(Change::Become {
+                    who: heir.name.clone(),
+                    character: "Imp".into(),
+                    evil,
+                });
+                self.tells
+                    .extend(after::is_now(game, &attacker.name, heir, "Imp", evil));
+            }
             if self.heirs.is_empty() && chosen {
                 self.effect = Some("No Minion is left to become the Imp.".into());
             }
+        }
+    }
+
+    /// The Demon learns whom the Lunatic chose.
+    fn pass_on_the_lunatic(&mut self, game: &GameStateBase, holder: Option<&PlayerOut>) {
+        let demon = holder.is_some_and(|p| category(game, p) == Some(CharacterType::Demon));
+        let mut players = game.players.iter();
+        let lunatic = players.find(|p| p.true_character == "Lunatic");
+        let Some(lunatic) = lunatic.filter(|_| demon) else {
+            return;
+        };
+        let chose = game.players.iter().filter(|p| {
+            let mut reminders = p.reminders.iter();
+            reminders.any(|r| r.name == "Chosen" && r.source.as_ref() == Some(&lunatic.name))
+        });
+        let chose: Vec<&str> = chose.map(|p| p.name.as_str()).collect();
+        if !chose.is_empty() {
+            self.ask += &format!(
+                " First point out {}, whom {}, the Lunatic, chose.",
+                list(&chose),
+                lunatic.name
+            );
         }
     }
 
@@ -941,7 +1137,7 @@ impl Turn {
         picked: &[&str],
         draft: &Draft,
     ) {
-        let picks = Picks::of(step);
+        let picks = Picks::of(game, step);
         // One of those concerned is drunk, once it is known who they are.
         let drunk_after = ["Sailor", "Innkeeper"].contains(&step.step.name.as_str());
         if drunk_after && picked.len() < picks.count() {
@@ -1028,6 +1224,12 @@ impl Turn {
                     .chain([2, *value])
                     .max()
                     .unwrap_or(2);
+                // Nobody can tell whether the storyteller forgot to mark them.
+                let unmarked = step.step.name == "Juggler" && *value == 0 && !liable;
+                if unmarked {
+                    self.guessed(given, heading(84.));
+                    return;
+                }
                 self.truth = Some(format!("True answer: {value}.{}", neighbours(game, step)));
                 let allowed = Some(can_show.as_slice());
                 self.number(*value, most, allowed, given, card.honesty, heading(84.));
@@ -1221,7 +1423,7 @@ impl Turn {
             CardContent::NewCharacter { character, .. } => {
                 self.must_show = true;
                 self.record = Some(format!("the {}", character.name));
-                self.faces.push(now_the(character.clone()));
+                self.faces.push(Face::Card(now_the(character.clone())));
             }
             CardContent::Grimoire => {
                 self.must_show = true;
@@ -1260,11 +1462,37 @@ impl Turn {
                         let told = self.record.take().unwrap_or_default();
                         self.record = Some(format!("{told} for {}", list(picked)));
                     }
+                    ("Mathematician", _) => {
+                        let marked =
+                            |p: &&PlayerOut| p.status_effects.iter().any(|e| e == "Abnormal");
+                        let count = game.players.iter().filter(marked).count() as u32;
+                        self.truth = Some(format!(
+                            "{count} marked Abnormal: their ability went wrong because of somebody else’s."
+                        ));
+                        self.number(count, 5, None, given, card.honesty, heading(76.));
+                    }
                     ("Dreamer", [chosen]) => self.dream(game, chosen, given, card.honesty),
                     ("Seamstress" | "Chambermaid" | "Dreamer", _) => {}
                     _ => self.truth = Some(polish(instruction)),
                 }
             }
+        }
+    }
+
+    /// How many the Juggler had right, when nothing was marked during the day.
+    fn guessed(&mut self, given: Option<Answer>, heading: Part) {
+        self.truth = Some("Nobody is marked Correct. How many did they get right?".into());
+        if let Some(Answer::Number(right)) = given {
+            self.number(right, 5, None, None, Honesty::MustBeTrue, heading);
+        } else {
+            let values = (0..=5).map(Answer::Number).collect();
+            self.offer(values, &Answer::Number(0), None, false, Honesty::MustBeTrue);
+            self.waiting = true;
+        }
+        // Which of them is true is for the storyteller to say.
+        for choice in &mut self.choices {
+            choice.on &= !self.waiting;
+            choice.note = "";
         }
     }
 
@@ -1503,11 +1731,11 @@ fn yes_no(yes: bool) -> &'static str {
     if yes { "Yes" } else { "No" }
 }
 
-fn now_the(character: CharacterOut) -> Face {
-    Face::Card(vec![
+fn now_the(character: CharacterOut) -> Vec<Part> {
+    vec![
         text("You are now the", 96., false, 0.),
         pictures(vec![character], 400., 170., 24.),
-    ])
+    ]
 }
 
 pub(super) fn text(text: impl ToString, size: f32, bright: bool, gap: f32) -> Part {

@@ -2306,7 +2306,7 @@ pub fn starpass(r: &mut Rig) {
     r.go("Empath");
     r.act(Act::Dawn);
     r.shot("p5-dawn-untold");
-    r.act(Act::GoToNewImp);
+    r.act(Act::Tell("Imp".into(), 0));
     r.main();
     r.act(Act::CloseCard);
     r.act(Act::ToSleep);
@@ -2431,4 +2431,157 @@ pub fn moon(r: &mut Rig) {
     r.tap(Act::Choose(Choice::Nobody));
     r.draw(9);
     r.shot("v04-nobody");
+}
+
+/// A night on Bad Moon Rising, where most steps lead to something more.
+pub fn moonlit(r: &mut Rig) {
+    r.play();
+    let town = [
+        ("Po", "Po"),
+        ("Ann", "Assassin"),
+        ("Gil", "Gambler"),
+        ("Cor", "Courtier"),
+        ("Pat", "Professor"),
+        ("Goo", "Goon"),
+        ("Tin", "Tinker"),
+        ("Exa", "Exorcist"),
+        ("Gos", "Gossip"),
+    ];
+    r.game("bad_moon_rising", &town);
+    r.act(Act::Play);
+    r.post("/game/day/begin", json!({}));
+    r.post("/game/night/begin", json!({}));
+    r.draw(12);
+
+    r.go("Courtier");
+    r.tap(Act::Edit(Edit::Name));
+    r.shot("w01-courtier-choosing");
+    r.tap(Act::Pick("Gossip".into()));
+    r.draw(9);
+    r.shot("w02-courtier");
+    r.tap(Act::Main);
+    assert!(r.has("Cor", "No Ability") && r.has("Gos", "Drunk 1"));
+    r.tap(Act::Undo);
+    assert!(!r.has("Cor", "No Ability") && !r.has("Gos", "Drunk 1"));
+
+    r.go("Gambler");
+    r.pick("Goo");
+    r.shot("w03-gambler-asks");
+    r.tap(Act::Edit(Edit::Name));
+    r.tap(Act::Pick("Fool".into()));
+    r.draw(9);
+    r.shot("w04-gambler-wrong");
+    r.tap(Act::Undo);
+    r.tap(Act::Undo);
+
+    r.go("Exorcist");
+    r.pick("Po");
+    r.draw(9);
+    r.shot("w05-exorcist");
+    r.tap(Act::Main);
+    r.shot("w06-the-demon-is-told");
+    r.act(Act::Dawn);
+    r.shot("w07-dawn-untold");
+    r.act(Act::Tell("Exorcist".into(), 0));
+    r.draw(9);
+    r.tap(Act::Main);
+    r.shot("w08-card");
+    r.act(Act::CloseCard);
+    r.draw(9);
+    r.act(Act::ToSleep);
+    r.draw(9);
+    assert_ne!(r.step(), "Po", "the Demon doesn't wake");
+    // Back before the choice.
+    while r.has("Po", "Chosen") {
+        r.act(Act::Undo);
+    }
+
+    r.go("Po");
+    r.shot("w09-po");
+    r.act(Act::Dawn);
+    assert!(r.has("Po", "3 Attacks"));
+    r.shot("w10-dawn");
+    r.act(Act::Undo);
+    r.go("Po");
+    r.pick("Goo");
+    r.draw(9);
+    r.shot("w11-goon");
+    r.act(Act::Dawn);
+    assert!(r.alive("Goo") && r.has("Po", "Drunk"));
+    r.act(Act::Undo);
+    r.go("Tinker");
+    r.shot("w12-tinker");
+}
+
+/// Characters who turn into others.
+pub fn violets(r: &mut Rig) {
+    r.play();
+    let town = [
+        ("Fan", "Fang Gu"),
+        ("Pit", "Pit-Hag"),
+        ("Clo", "Clockmaker"),
+        ("Cer", "Cerenovus"),
+        ("Phil", "Philosopher"),
+        ("Mut", "Mutant"),
+        ("Ora", "Oracle"),
+        ("Jug", "Juggler"),
+    ];
+    r.game("sects_and_violets", &town);
+    r.act(Act::Play);
+    r.post("/game/day/begin", json!({}));
+    r.post("/game/night/begin", json!({}));
+    r.draw(12);
+    r.go("Philosopher");
+    r.shot("y01-philosopher");
+    r.tap(Act::Edit(Edit::Name));
+    r.tap(Act::Pick("Oracle".into()));
+    r.draw(9);
+    r.shot("y02-philosopher-oracle");
+    r.tap(Act::Main);
+    assert_eq!(r.role("Phil"), "Oracle");
+    assert!(r.has("Ora", "Drunk"));
+    assert_eq!(r.step(), "Cerenovus", "the night goes on");
+    r.tap(Act::Undo);
+    assert_eq!(r.role("Phil"), "Philosopher");
+
+    r.go("Cerenovus");
+    r.pick("Ora");
+    r.tap(Act::Edit(Edit::Name));
+    r.tap(Act::Pick("Mutant".into()));
+    r.draw(9);
+    r.shot("y05-cerenovus");
+    r.tap(Act::Main);
+    r.draw(9);
+    r.tap(Act::Main);
+    r.shot("y06-mad-card");
+    r.act(Act::CloseCard);
+    r.draw(9);
+    r.act(Act::ToSleep);
+    r.draw(9);
+
+    r.go("Pit-Hag");
+    r.pick("Clo");
+    r.tap(Act::Edit(Edit::Name));
+    r.tap(Act::Pick("Sage".into()));
+    r.draw(9);
+    r.shot("y03-pit-hag");
+    r.tap(Act::Main);
+    assert_eq!(r.role("Clo"), "Sage");
+    r.draw(9);
+    r.shot("y04-told-first");
+    r.go("Fang Gu");
+    r.pick("Mut");
+    r.draw(9);
+    r.shot("y07-fang-gu");
+    r.tap(Act::Main);
+    assert!(!r.alive("Fan") && r.role("Mut") == "Fang Gu");
+    r.draw(9);
+    r.tap(Act::Main);
+    r.shot("y08-now-the-fang-gu");
+    r.act(Act::CloseCard);
+    r.draw(9);
+    r.act(Act::ToSleep);
+    r.draw(9);
+    r.go("Juggler");
+    r.shot("y09-juggler");
 }

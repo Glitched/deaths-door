@@ -45,8 +45,8 @@ fn every_choice_is_kept_the_right_way() {
         ),
         (
             "bad_moon_rising",
-            "Assassin attack, Chambermaid noted, Devil's Advocate reminder, Exorcist handover, \
-             Gambler noted, Godfather attack, Gossip attack, Innkeeper reminder, Po attack, \
+            "Assassin attack, Chambermaid noted, Devil's Advocate reminder, Exorcist reminder, \
+             Gambler noted, Godfather attack, Gossip attack, Innkeeper reminder, Moonchild attack, Po attack, \
              Professor noted, Pukka handover, Sailor noted, Shabaloth attack, Zombuul attack",
         ),
     ] {
@@ -61,7 +61,7 @@ fn every_choice_is_kept_the_right_way() {
             let table = Table::new(&name, script, &players, first);
             let game = table.game();
             found.extend(game.night_steps.iter().filter_map(|step| {
-                let how = match Picks::of(step) {
+                let how = match Picks::of(&game, step) {
                     Picks::None => return None,
                     Picks::Reminder(..) => "reminder",
                     Picks::Handover(_) => "handover",
@@ -489,7 +489,7 @@ fn nobody_can_be_chosen_against_the_rules() {
     ];
     let table = Table::new("barred-bmr", "bad_moon_rising", &players, false);
     kill(&table, "Gus");
-    table.mark("Flo", "Chosen", "Di");
+    table.mark("Flo", "Chosen Last Night", "Di");
     assert_eq!(barred(&table, "Chambermaid"), "Ann Gus");
     assert_eq!(barred(&table, "Sailor"), "Gus");
     assert_eq!(barred(&table, "Devil's Advocate"), "Gus");

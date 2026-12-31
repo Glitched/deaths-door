@@ -75,7 +75,8 @@ impl App {
                         img(image)
                             .absolute()
                             .left(u(-icon * scale / 4.))
-                            .top(u(-icon * scale / 4.))
+                            // The art sits high in its picture.
+                            .top(u(-icon * scale / 10.))
                             .size(u(icon * scale * 1.5))
                             .opacity(0.8)
                     });
