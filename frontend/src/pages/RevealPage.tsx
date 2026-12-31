@@ -115,7 +115,7 @@ export function RevealPage() {
         {step === "waiting" && (
           <div>
             <h1
-              className="text-3xl animate-[colorShift_2s_ease-in-out_infinite_alternate]"
+              className="text-3xl animate-[colorShift_2s_cubic-bezier(0.37,0,0.63,1)_infinite_alternate]"
               style={{ fontFamily: "var(--font-timer)" }}
             >
               Your role is...

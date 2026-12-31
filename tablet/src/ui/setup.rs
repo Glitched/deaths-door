@@ -6,19 +6,17 @@ mod players;
 mod script;
 mod seats;
 
-use std::collections::HashMap;
-use std::time::Instant;
-
 use deaths_door::routes::game::GameStateResponse;
 use deaths_door::script_name::ScriptName;
 use gpui::{Bounds, Context, Div, KeyDownEvent, Pixels, Window, div, prelude::*, rgb};
 
 use super::circle::Layout;
 use super::field::Field;
+use super::motion::SEAT;
 use super::plan::{Bag, FEWEST, MOST, Plan, Regulars, Step, Table};
 use super::play::Over;
 use super::theme::{BUTTON_OFF, RED, SPENT, TEXT, WHITE, line, u};
-use super::{Act, App, marks};
+use super::{Act, App};
 
 /// Everything a press can do here.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,7 +92,6 @@ pub struct Setup {
     /// The seat whose player is being changed.
     changing: Option<usize>,
     drag: Option<Drag>,
-    glide: Glide,
     /// Whose belief is being chosen.
     deceiving: Option<String>,
     /// The character whose rule is shown, and where they are on the screen.
@@ -120,7 +117,6 @@ impl Setup {
             problem: None,
             changing: None,
             drag: None,
-            glide: Glide::default(),
             deceiving: None,
             about: None,
             lifted: None,
@@ -388,6 +384,16 @@ impl Setup {
         })
     }
 
+    /// The code is over the whole screen.
+    pub fn shows_code(&self) -> bool {
+        self.code
+    }
+
+    /// Everyone's characters are on the screen.
+    pub fn shows_roles(&self) -> bool {
+        self.roles
+    }
+
     pub fn tell(&mut self, name: String, near: Bounds<Pixels>) {
         self.about = Some((name, near));
     }
@@ -436,81 +442,6 @@ impl Setup {
     }
 }
 
-/// Where players are drawn on their way to new seats, by name.
-#[derive(Default)]
-struct Glide(HashMap<String, Track>);
-
-struct Track {
-    from: [f32; 2],
-    to: [f32; 2],
-    since: Option<Instant>,
-}
-
-impl Glide {
-    const SECONDS: f32 = 0.18;
-
-    /// Where to draw everyone, given where they belong. Whoever is `held`
-    /// follows the finger, and glides from there when let go.
-    fn places(
-        &mut self,
-        seats: &[(String, [f32; 2])],
-        held: Option<(&str, [f32; 2])>,
-        now: Instant,
-        window: &Window,
-    ) -> Vec<[f32; 2]> {
-        self.0
-            .retain(|name, _| seats.iter().any(|(n, _)| n == name));
-        let mut moving = false;
-        let places = seats.iter().map(|(name, seat)| {
-            let track = self.0.entry(name.clone()).or_insert(Track {
-                from: *seat,
-                to: *seat,
-                since: None,
-            });
-            if let Some((_, at)) = held.filter(|(held, _)| held == name) {
-                *track = Track {
-                    from: at,
-                    to: at,
-                    since: None,
-                };
-                return at;
-            }
-            let here = track.at(now);
-            if track.to != *seat {
-                *track = Track {
-                    from: here,
-                    to: *seat,
-                    since: Some(now),
-                };
-            }
-            moving |= track.moving(now);
-            here
-        });
-        let places = places.collect();
-        if moving {
-            window.request_animation_frame();
-        }
-        places
-    }
-}
-
-impl Track {
-    fn progress(&self, now: Instant) -> f32 {
-        let since = self.since.map(|since| now.duration_since(since));
-        since.map_or(1., |time| (time.as_secs_f32() / Glide::SECONDS).min(1.))
-    }
-
-    fn moving(&self, now: Instant) -> bool {
-        self.progress(now) < 1.
-    }
-
-    fn at(&self, now: Instant) -> [f32; 2] {
-        let slowing = 1. - (1. - self.progress(now)).powi(3);
-        let mix = |i: usize| self.from[i] + (self.to[i] - self.from[i]) * slowing;
-        [mix(0), mix(1)]
-    }
-}
-
 impl App {
     pub(super) fn render_setup(
         &mut self,
@@ -531,6 +462,31 @@ impl App {
             Step::Characters => self.render_bag(state, window, cx),
             Step::Seats => self.render_seating(state, window, cx),
         }
+    }
+
+    /// Where to draw everyone, given where they belong. They go round the
+    /// table to get there. Whoever is `held` follows the finger, and goes on
+    /// from there when let go.
+    fn places(
+        &self,
+        layout: Layout,
+        seats: &[(String, [f32; 2])],
+        held: Option<(&str, [f32; 2])>,
+    ) -> Vec<[f32; 2]> {
+        let place = |(name, to): &(String, [f32; 2])| {
+            if let Some((_, at)) = held.filter(|(held, _)| held == name) {
+                let [angle, out] = layout.round(at);
+                self.motion.hold_angle("seat angle", name, angle);
+                self.motion.hold("seat out", name, out);
+                return at;
+            }
+            let [angle, out] = layout.round(*to);
+            layout.place([
+                self.motion.follow_angle("seat angle", name, angle, SEAT),
+                self.motion.follow("seat out", name, out, SEAT),
+            ])
+        };
+        seats.iter().map(place).collect()
     }
 
     fn setup(&self) -> &Setup {
@@ -564,14 +520,10 @@ impl App {
                 .flex()
                 .items_center()
                 .child(line(name, if here { 26. } else { 19. }, color))
-                .children(here.then(|| {
-                    marks::underline(RED)
-                        .absolute()
-                        .left(u(10.))
-                        .right(u(10.))
-                        .bottom(u(4.))
-                        .h(u(7.))
-                }))
+                .children(
+                    self.underline(name, here, RED)
+                        .map(|line| line.left(u(10.)).right(u(10.)).bottom(u(4.)).h(u(7.))),
+                )
                 .children(go)
         });
         let undo = matches!(setup.plan.step, Step::Players | Step::Characters).then(|| {

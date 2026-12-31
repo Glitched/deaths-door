@@ -6,8 +6,8 @@ use deaths_door::routes::game::GameStateResponse;
 use gpui::{Context, Div, Window, div, img, prelude::*, rgb};
 
 use super::super::icons::{Scale, Tone};
+use super::super::motion::LIGHT;
 use super::super::plan::{TYPES, needs_bluffs, type_name};
-use super::super::start::frame;
 use super::super::theme::{
     self, EVIL, FAINT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, fit, fit_label, in_rows,
     label, line, prose, title, u,
@@ -71,12 +71,15 @@ impl App {
                 count += &format!(", {what} {by}");
             }
             let several = if kind == 3 { need[3] } else { 2 };
+            let drawn = self
+                .motion
+                .draw("strokes", kind.to_string(), have[kind] as f32);
             let heading = heading(
                 type_name(kind, several),
                 kind > 1,
                 count,
                 off,
-                have[kind],
+                drawn,
                 need[kind],
             );
             let characters = characters.into_iter().map(|character| {
@@ -154,7 +157,7 @@ impl App {
                 false,
                 count,
                 short,
-                chosen,
+                self.motion.draw("strokes", "bluffs", chosen as f32),
                 wanted,
             ))
             .child(bluffing);
@@ -239,7 +242,11 @@ impl App {
                             .flex()
                             .items_end()
                             .gap(u(16.))
-                            .child(line(total.to_string(), 158., color).line_height(u(164.)))
+                            .child(self.motion.count(
+                                "bag",
+                                total as f32,
+                                line(total.to_string(), 158., color).line_height(u(164.)),
+                            ))
                             .child(line(format!("of {players}"), 32., TEXT).mb(u(22.))),
                     )
                     .child(div().mt(u(4.)).children(say))
@@ -276,7 +283,7 @@ impl App {
                 div().flex().child(main)
             }
         };
-        let screen = frame(self.setup_top(state, None), left, right, buttons);
+        let screen = self.frame(self.setup_top(state, None), left, right, buttons);
         div()
             .size_full()
             .relative()
@@ -307,11 +314,14 @@ impl App {
             (_, _, true) => 0xc4665e,
             _ => 0xa08783,
         };
-        let shown = match (on || bright, evil) {
+        let least = match (bright, evil) {
             (true, _) => 1.,
             (_, true) => 0.35,
             _ => 0.6,
         };
+        let key = format!("{act:?}");
+        let light = self.motion.fade("bag", &key, on, LIGHT);
+        let shown = least + (1. - least) * light;
         let name = super::super::turn::polish(&character.name);
         let size = fit_label(&name, 17., width - 6., window);
         div()
@@ -336,10 +346,10 @@ impl App {
                     .mt(u(4.))
                     .line_height(u(28.))
                     .when(evil, |name| name.italic())
-                    .children(on.then(|| {
-                        let line = marks::underline(GOLD).absolute();
-                        line.left(u(-4.)).right(u(-4.)).bottom(u(-5.)).h(u(9.))
-                    })),
+                    .children(
+                        self.underline(&key, on, GOLD)
+                            .map(|line| line.left(u(-4.)).right(u(-4.)).bottom(u(-5.)).h(u(9.))),
+                    ),
             )
             .child(self.targets.over(act))
     }
@@ -417,7 +427,7 @@ fn heading(
     evil: bool,
     count: String,
     off: bool,
-    have: usize,
+    have: f32,
     need: usize,
 ) -> Div {
     div()

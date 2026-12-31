@@ -3,9 +3,8 @@
 use deaths_door::routes::game::GameStateResponse;
 use gpui::{Context, Div, Window, div, img, prelude::*, rgb};
 
-use super::super::circle::Layout;
+use super::super::motion::{Drawn, HAND, LIGHT};
 use super::super::plan::{FEWEST, MOST, split, type_name};
-use super::super::start::frame;
 use super::super::theme::{
     EVIL, GOLD, MUTED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, fit_label, in_rows, label, line,
     title, u,
@@ -20,7 +19,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let left = self.render_table(window, cx);
+        let left = self.render_table(window);
         let right = self.render_names(window, cx);
         let (players, empty) = {
             let table = &self.setup().plan.table;
@@ -43,18 +42,18 @@ impl App {
         div()
             .size_full()
             .relative()
-            .child(frame(self.setup_top(state, None), left, right, buttons))
+            .child(self.frame(self.setup_top(state, None), left, right, buttons))
             .children(self.render_lost())
     }
 
     /// The numbered seats. The hand shows whose is next.
-    fn render_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_table(&self, window: &Window) -> Div {
         let setup = self.setup();
         let seating = setup.seating();
         let (drag, changing) = (setup.drag.clone(), setup.changing);
         let (count, ring) = (seating.names.len(), setup.ring());
         let empty = ring - count;
-        let layout = Layout::stage(ring).around([196., 176.]);
+        let layout = self.stage(ring).around([196., 176.]);
         let held = drag
             .as_ref()
             .map(|drag| (seating.names[drag.to].clone(), drag.at));
@@ -66,9 +65,11 @@ impl App {
         };
         let name = |seat: usize| seating.names.get(seat).map_or("", String::as_str);
         let pointing = aim.and_then(|seat| layout.point_at(seat, ring, name(seat), window));
-        let hand = self.hand(pointing, window, cx);
+        let hand = self.point(layout, pointing);
         let lamp = aim.map(|seat| {
             let [x, y] = layout.seat(seat, ring);
+            let x = self.motion.follow("lamp x", "", x, HAND.to_within(0.1));
+            let y = self.motion.follow("lamp y", "", y, HAND.to_within(0.1));
             img(self.icons.glow.clone())
                 .absolute()
                 .left(u(x - 150.))
@@ -83,14 +84,12 @@ impl App {
             .enumerate()
             .map(|(seat, name)| (name.clone(), layout.seat(seat, ring)))
             .collect();
-        let now = cx.background_executor().now();
-        let setup = self.game_mut().and_then(|game| game.setup_mut());
-        let Some(setup) = setup else { return div() };
         let held = held.as_ref().map(|(name, at)| (name.as_str(), *at));
-        let places = setup.glide.places(&belong, held, now, window);
+        let places = self.places(layout, &belong, held);
 
         // Everyone keeps the seat they have in the plan until the drag ends.
         let seats = &self.setup().plan.table.names;
+        let new = self.motion.is_new("table", "");
         let mut taken = Vec::new();
         for ((name, _), [x, y]) in belong.iter().zip(places) {
             let here = seats.iter().position(|n| n == name).unwrap_or(0);
@@ -105,11 +104,13 @@ impl App {
             };
             let [w, h] = layout.touch_area(here, ring);
             let room = if ring > 12 { 126. } else { 152. };
+            let circled = self.ring(name, on);
+            let light = self.motion.enter_unless(new, "sat", name, LIGHT);
             let name = line(name.clone(), fit(name, 32., room, window).max(15.), color)
                 .relative()
                 .line_height(u(42.))
-                .children(on.then(|| {
-                    let ring = marks::ring(GOLD).absolute().left(u(-26.)).right(u(-26.));
+                .children(circled.map(|ring| {
+                    let ring = ring.left(u(-26.)).right(u(-26.));
                     ring.top(u(-5.)).h(u(52.))
                 }));
             let seat = div()
@@ -125,6 +126,7 @@ impl App {
                     div()
                         .absolute()
                         .top(u(h / 2. - 49.))
+                        .opacity(light)
                         .flex()
                         .flex_col()
                         .items_center()
@@ -148,7 +150,12 @@ impl App {
                 .flex_col()
                 .items_center()
                 .child(label((seat + 1).to_string(), 20., color).line_height(u(28.)))
-                .child(marks::underline(color).mt(u(26.)).w(u(84.)).h(u(8.)))
+                .child(
+                    marks::underline(color, Drawn::WHOLE)
+                        .mt(u(26.))
+                        .w(u(84.))
+                        .h(u(8.)),
+                )
         });
 
         let say = match &drag {
@@ -182,7 +189,7 @@ impl App {
             .children(close);
         div()
             .children(lamp)
-            .children(hand.map(|at| marks::hand(layout.centre, at).absolute().inset_0()))
+            .children(hand)
             .child(middle)
             .children(gaps)
             .children(taken.into_iter().map(|(_, seat)| seat))

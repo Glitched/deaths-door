@@ -10,6 +10,7 @@ pub mod ending;
 mod field;
 mod icons;
 mod marks;
+mod motion;
 mod night;
 pub mod plan;
 mod play;
@@ -31,21 +32,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use deaths_door::alignment::Alignment;
-use deaths_door::game_state::{ExecutionResult, JudgeRuling};
+use deaths_door::game_state::{ExecutionResult, JudgeRuling, Phase};
 use deaths_door::routes::game::GameStateResponse;
 use deaths_door::status_effect::PlayerId;
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Pixels, Point, Render,
-    SharedString, Window, div, prelude::*, rgb,
+    Bounds, Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Pixels, Point,
+    Render, SharedString, Styled, Window, div, prelude::*, rgb,
 };
 
 use self::compose::Compose;
 use self::icons::Icons;
-use self::play::{Game, Over};
+use self::motion::Motion;
+use self::play::{Game, Over, Place};
 use self::setup::Do;
 use self::sheet::Leaf;
 use self::theme::{
-    BUTTON, BUTTON_OFF, BUTTON_PRESSED, GOLD, MAIN, MAIN_PRESSED, SELECTED, TEXT, WHITE, u,
+    BUTTON, BUTTON_OFF, BUTTON_PRESSED, GOLD, MAIN, MAIN_PRESSED, MAIN_WAITING, SELECTED,
+    SELECTED_PRESSED, TEXT, WHITE, mix, u,
 };
 use self::today::{Choice, View};
 use self::touch::{Press, Targets};
@@ -213,6 +216,17 @@ pub struct App {
     press: Option<Press>,
     /// Where and when a finger last lifted from something pressable.
     touched: Option<(Point<Pixels>, Instant)>,
+    /// What was pressed last, and when it was let go.
+    cooling: Option<(Act, Instant)>,
+    motion: Motion,
+    /// Where the code was that is shown large.
+    code_from: Option<Bounds<Pixels>>,
+    /// Secrets were on the screen a moment ago.
+    secrets: bool,
+    /// What kind of screen this is.
+    kind: String,
+    /// The day or night on the screen, and whether it has only just begun.
+    phase: (String, bool),
     icons: Icons,
     /// Which game's replies to take.
     games: usize,
@@ -252,6 +266,12 @@ impl App {
             targets: Targets::default(),
             press: None,
             touched: None,
+            cooling: None,
+            motion: Motion::new(cx.background_executor().now()),
+            code_from: None,
+            secrets: false,
+            kind: String::new(),
+            phase: (String::new(), false),
             icons: Icons::new(),
             games: 0,
         }
@@ -328,6 +348,11 @@ impl App {
         self.game().is_some_and(|game| game.busy())
     }
 
+    /// Whether anything on the screen is still on its way somewhere.
+    pub fn is_moving(&self) -> bool {
+        self.motion.is_moving()
+    }
+
     /// Where something pressable is on the screen, for tests.
     pub fn find(&self, act: &Act) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.targets.find(act)
@@ -357,6 +382,10 @@ impl App {
                 if let (Some(setup), Some(near)) = (setup, near) {
                     setup.tell(name, near);
                 }
+            }
+            Act::Setup(Do::Code(true)) if self.code_from.is_none() => {
+                self.code_from = self.targets.find(&act);
+                return self.act(act, cx);
             }
             Act::Rule(name) => {
                 let near = self.targets.find(&Act::Rule(name.clone()));
@@ -439,9 +468,75 @@ impl App {
         self.act(act, cx);
     }
 
+    /// Whether something is on the screen that the town mustn't see.
+    fn shows_secrets(&self) -> bool {
+        let Some(game) = self.game().filter(|_| !self.covered && !self.leaving) else {
+            return false;
+        };
+        let Some(state) = &game.state else {
+            return false;
+        };
+        let state = &state.base;
+        match (&game.over, game.setup()) {
+            (Over::Tv | Over::Card(_) | Over::Asleep, _) => false,
+            (_, Some(setup)) => setup.shows_roles(),
+            _ if state.winner.is_some() => true,
+            _ if state.phase == Phase::Day => self.peeking(),
+            _ => game.place != Place::Step || state.current_night_step != "Dusk",
+        }
+    }
+
+    /// Another kind of screen comes up out of the dark, and a new day or night
+    /// takes longer over it. Secrets are gone at once, whatever comes next.
+    fn light(&mut self) -> f32 {
+        let secrets = self.shows_secrets();
+        let hides = self.secrets && !secrets;
+        self.secrets = secrets;
+        if hides {
+            self.motion.forget();
+        }
+        let game = self.game().filter(|_| !self.leaving);
+        let state = game.and_then(|game| Some((game, &game.state.as_ref()?.base)));
+        let mut phase = false;
+        let kind = match state {
+            _ if self.covered => "cover".into(),
+            None => "start".into(),
+            Some((game, state)) => match &game.over {
+                Over::Tv => "tv".into(),
+                Over::Card(_) => "card".into(),
+                Over::Asleep => "asleep".into(),
+                Over::Characters(about) => format!("characters {about:?}"),
+                Over::Compose(_) => "compose".into(),
+                _ if game.setup().is_some() => "setup".into(),
+                _ if state.players.is_empty() => "tv".into(),
+                _ if game.rewind.is_some() => "rewind".into(),
+                _ => {
+                    phase = true;
+                    let over = state.winner.is_some();
+                    format!("{:?} {} {over}", state.phase, state.day_number)
+                }
+            },
+        };
+        if self.kind != kind {
+            self.kind.clone_from(&kind);
+            if phase {
+                self.phase = (kind.clone(), self.phase.0 != kind);
+            }
+        } else if hides {
+            // The rest of the screen stays as it is.
+            self.motion.skip();
+        }
+        let ease = if phase && self.phase.1 {
+            motion::DAWN
+        } else {
+            motion::LIGHT
+        };
+        self.motion.enter("light", kind, ease)
+    }
+
     /// A pressable box. Buttons have a fill and no outline.
     fn button(&self, act: Act) -> Div {
-        let pressed = self.pressed(&act);
+        let warm = self.warmth(&act);
         div()
             .relative()
             .flex_none()
@@ -449,15 +544,42 @@ impl App {
             .items_center()
             .justify_center()
             .rounded(u(theme::CORNER))
-            .bg(rgb(if pressed { BUTTON_PRESSED } else { BUTTON }))
+            .bg(rgb(mix(BUTTON, BUTTON_PRESSED, warm)))
             .text_color(rgb(TEXT))
             .child(self.targets.over(act))
     }
 
     /// A button for one of several settings; gold when it is the one.
     fn option(&self, act: Act, on: bool) -> Div {
-        self.button(act)
-            .when(on, |b| b.bg(rgb(SELECTED)).text_color(rgb(GOLD)))
+        let warm = self.warmth(&act);
+        self.button(act).when(on, |b| {
+            b.bg(rgb(mix(SELECTED, SELECTED_PRESSED, warm)))
+                .text_color(rgb(GOLD))
+        })
+    }
+
+    /// The circle round what is chosen, to put over its text.
+    fn ring(&self, name: &str, on: bool) -> Option<impl IntoElement + Styled + use<>> {
+        let drawn = self.motion.mark("ring", name, on, motion::PEN)?;
+        Some(marks::ring(GOLD, drawn).absolute())
+    }
+
+    /// The line under what is chosen from many.
+    fn underline(
+        &self,
+        name: &str,
+        on: bool,
+        color: u32,
+    ) -> Option<impl IntoElement + Styled + use<>> {
+        let quick = motion::PEN.lasting(0.2);
+        let drawn = self.motion.mark("underline", name, on, quick)?;
+        Some(marks::underline(color, drawn).absolute())
+    }
+
+    /// Something new on a screen that was there already, coming down a little.
+    fn come(&self, name: impl Into<String>, what: Div) -> Div {
+        let part = self.motion.enter("come", name, motion::ARRIVE);
+        motion::arriving(what, part, [0., -10.])
     }
 
     /// The one button that moves the game on, in the corner.
@@ -469,14 +591,18 @@ impl App {
         ready: bool,
         size: f32,
     ) -> Div {
-        let pressed = self.pressed(&act);
+        // It lights up as it starts to take presses.
+        let lit = match act {
+            Act::Main => self.game().map_or(1., |game| game.settling(&self.motion)),
+            _ => 1.,
+        };
+        let fill = mix(MAIN_WAITING, MAIN, lit);
+        let fill = mix(fill, MAIN_PRESSED, self.warmth(&act));
         self.button(act)
             .flex_col()
             .flex_1()
             .h(u(124.))
-            .when(ready, |b| {
-                b.bg(rgb(if pressed { MAIN_PRESSED } else { MAIN }))
-            })
+            .when(ready, |b| b.bg(rgb(fill)))
             .text_color(rgb(WHITE))
             .child(
                 theme::line(text, size, WHITE)
@@ -512,13 +638,26 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::scale(window);
+        self.motion
+            .begin(cx.background_executor().now(), cx.reduce_motion());
+        if self
+            .game()
+            .and_then(Game::setup)
+            .is_none_or(|setup| !setup.shows_code())
+        {
+            self.code_from = None;
+        }
+        let light = self.light();
         let screen = if self.covered {
-            self.render_cover(window, cx).into_any_element()
+            self.render_cover(cx).into_any_element()
         } else if self.game().is_none() || self.leaving {
             self.render_start(window).into_any_element()
         } else {
             self.render_game(window, cx).into_any_element()
         };
+        if self.motion.end() {
+            window.request_animation_frame();
+        }
         let [left, top] = theme::corner(window);
         theme::page()
             .size_full()
@@ -535,6 +674,7 @@ impl Render for App {
                     .w(u(theme::WIDTH))
                     .h(u(theme::HEIGHT))
                     .overflow_hidden()
+                    .opacity(light)
                     .child(screen),
             )
     }

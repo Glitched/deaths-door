@@ -8,25 +8,22 @@ use deaths_door::game_state::Phase;
 use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::GameStateBase;
 use gpui::{
-    Context, Div, IntoElement, RenderImage, StatefulInteractiveElement, Window, div, prelude::*,
-    rgb,
+    Context, Div, IntoElement, RenderImage, StatefulInteractiveElement, Window, div, point,
+    prelude::*, px, rgb,
 };
 
 use super::characters::Cell;
 use super::circle::{self, Layout, Seat};
 use super::icons::{Scale, Tone};
 use super::marks::{self, Pointing};
+use super::motion::{ARRIVE, HAND, ROOM, arriving};
 use super::play::{Over, Place};
-use super::start::frame;
 use super::theme::{
     self, BRIGHT, BUTTON_OFF, GOLD, MUTED, RED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, fit_label,
     headline, in_rows, label, line, prose, title, u,
 };
 use super::turn::{self, Edit, Turn, list, picked, polish, short};
 use super::{Act, App};
-
-/// How long the hand takes to reach the next player.
-const TRAVEL: f32 = 0.32;
 
 impl App {
     pub(super) fn icon(
@@ -192,7 +189,7 @@ impl App {
                     seat.barred = !turn.takes(&seat.name);
                     seat.pressed &= !seat.barred;
                 }
-                let layout = Layout::stage(seats.len());
+                let layout = self.stage(seats.len());
                 let pointing = match turn.wake.as_slice() {
                     [only] => {
                         let seat = game.players.iter().position(|p| p.name == *only);
@@ -200,7 +197,7 @@ impl App {
                     }
                     _ => None,
                 };
-                let hand = self.hand(pointing, window, cx);
+                let hand = self.point(layout, pointing);
                 let night = format!("Night {}", game.day_number + 1);
                 let alive = format!("{} alive", game.living_player_count);
                 let hint = (game.is_first_night && !asleep && draft == turn::Draft::default())
@@ -211,15 +208,9 @@ impl App {
                             .bottom(u(18.))
                     });
                 div()
-                    .child(circle::seats(
-                        layout,
-                        seats,
-                        &self.icons,
-                        &self.targets,
-                        window,
-                    ))
-                    .children(hand.map(|at| marks::hand(layout.centre, at).absolute().inset_0()))
-                    .child(circle::middle(layout, night, 88., alive))
+                    .child(self.circle(layout, seats, window))
+                    .children(hand)
+                    .child(circle::middle(layout, night, alive))
                     .children(hint)
             }
         };
@@ -227,38 +218,29 @@ impl App {
         let row = self.render_row(game, cx);
         let side = self.render_turn(&turn, editing, window, cx);
         let buttons = self.render_buttons(game, &turn, &draft, window, cx);
-        frame(row, left, side, buttons)
+        self.frame(row, left, side, buttons)
     }
 
-    /// The hand moves round the circle from wherever it is now.
-    pub(super) fn hand(
-        &mut self,
-        to: Option<Pointing>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Pointing> {
-        let now = cx.background_executor().now();
-        let game = self.game_mut()?;
-        let Some(to) = to else {
-            game.hand = None;
-            return None;
+    /// The hand, swinging round the circle from wherever it is now. It reaches
+    /// out when there is somewhere to point, and fades where it is when not.
+    pub(super) fn point(&self, layout: Layout, to: Option<Pointing>) -> Option<Div> {
+        let out = self.motion.fade("hand", "", to.is_some(), ARRIVE);
+        let last = || {
+            Some(Pointing {
+                angle: self.motion.last("hand angle")?,
+                reach: self.motion.last("hand reach")?,
+                size: self.motion.last("hand size")?,
+            })
         };
-        let progress = |since| (now.duration_since(since).as_secs_f32() / TRAVEL).min(1.);
-        let here = game.hand.map(|(from, to, since)| {
-            Pointing::between(from, to, 1. - (1. - progress(since)).powi(3))
-        });
-        let moving = match game.hand {
-            Some((_, target, since)) if target == to => progress(since) < 1.,
-            _ => {
-                game.hand = Some((here.unwrap_or(to), to, now));
-                here.is_some()
-            }
+        let to = to.or_else(last).filter(|_| out > 0.)?;
+        let length = HAND.to_within(0.1);
+        let at = Pointing {
+            angle: self.motion.follow_angle("hand angle", "", to.angle, HAND),
+            reach: self.motion.follow("hand reach", "", to.reach, length) - 30. * (1. - out),
+            size: self.motion.follow("hand size", "", to.size, HAND),
         };
-        if !moving {
-            return Some(to);
-        }
-        window.request_animation_frame();
-        here
+        let hand = marks::hand(layout.centre, at).size_full();
+        Some(div().absolute().inset_0().opacity(out).child(hand))
     }
 
     /// Tonight's order, with where we are.
@@ -296,11 +278,24 @@ impl App {
             now: dawn,
         });
         let at = stops.iter().position(|s| s.now).unwrap_or(0);
-        if play.row_at != Some(at) {
-            // Keep a step on either side in view.
-            play.row.scroll_to_item((at + 1).min(stops.len() - 1));
-            if let Some(play) = self.game_mut() {
-                play.row_at = Some(at);
+        if play.row_at != Some(at)
+            && let Some(play) = self.game_mut()
+        {
+            play.row_at = Some(at);
+            play.row_to = play.row_for(at, stops.len());
+        }
+        let play = self.game().expect("it is being shown");
+        if let Some(to) = play.row_to {
+            let here = f32::from(play.row.offset().x);
+            let at = self
+                .motion
+                .follow_from("row", "", here, to, ROOM.to_within(0.5));
+            play.row.set_offset(point(px(at), px(0.)));
+            // Then it is left to whoever scrolls it.
+            if at == to
+                && let Some(play) = self.game_mut()
+            {
+                play.row_to = None;
             }
         }
         let play = self.game().expect("it is being shown");
@@ -325,14 +320,10 @@ impl App {
                 .justify_center()
                 .on_click(cx.listener(move |app, _, _, cx| app.act(act.clone(), cx)))
                 .child(line(stop.text, if stop.now { 26. } else { 19. }, color))
-                .children(stop.now.then(|| {
-                    marks::underline(RED)
-                        .absolute()
-                        .left(u(10.))
-                        .right(u(10.))
-                        .bottom(u(4.))
-                        .h(u(7.))
-                }))
+                .children(
+                    self.underline(&format!("step {i}"), stop.now, RED)
+                        .map(|line| line.left(u(10.)).right(u(10.)).bottom(u(4.)).h(u(7.))),
+                )
         });
         div()
             .h(u(72.))
@@ -389,7 +380,7 @@ impl App {
             false => undo.bg(rgb(BUTTON_OFF)).opacity(0.5),
         };
         let redo = game.can_redo();
-        let redo = redo.then(|| self.small_button(Act::Redo, "Put it back"));
+        let redo = redo.then(|| self.come("redo", self.small_button(Act::Redo, "Put it back")));
         let tv = self.small_button(Act::Tv, "TV");
         corner().children(redo).child(undo).child(tv)
     }
@@ -405,6 +396,15 @@ impl App {
         let sub = fit(&turn.sub, 24., SIDE, window).max(17.);
         // The longest steps get a little less air, so all of it fits.
         let busy = !turn.marks.is_empty() && turn.must_show || turn.leeway.is_some();
+        // What a choice brings comes in by itself. What was there all along, or
+        // came with the step, doesn't.
+        let place = format!("{} {}", turn.title, turn.sub);
+        let new = self.motion.is_new("place", &place);
+        let come = |name: &str, what: Div| {
+            let name = format!("{place} {name}");
+            let part = self.motion.enter_unless(new, "come", name, ARRIVE);
+            arriving(what, part, [0., -10.])
+        };
         let side = div()
             .flex_1()
             .pt(u(20.))
@@ -424,7 +424,11 @@ impl App {
                 }
                 None => prose(turn.sub.clone(), sub, MUTED),
             }))
-            .children(turn.warning.clone().map(|w| prose(w, 23., WARNING)))
+            .children(
+                turn.warning
+                    .clone()
+                    .map(|w| come(&w, prose(w.clone(), 23., WARNING))),
+            )
             .child(prose(
                 turn.ask.clone(),
                 if busy { 23. } else { 26. },
@@ -454,7 +458,10 @@ impl App {
                             18.,
                             theme::effect(&mark.reminder),
                         ))
-                        .child(line(on, 28., if mark.active { GOLD } else { WHITE })),
+                        .child(come(
+                            &format!("{} {on}", mark.reminder),
+                            line(on.clone(), 28., if mark.active { GOLD } else { WHITE }),
+                        )),
                 )
                 .children(button.map(|text| {
                     self.button(Act::Mark(mark.reminder.clone()))
@@ -477,8 +484,8 @@ impl App {
                 .flex()
                 .flex_col()
                 .child(label(heading.clone(), 18., MUTED))
-                .child(prose(text.clone(), size, WHITE))
-                .children(effect.map(|e| prose(e, 21., TEXT).mt(u(4.))))
+                .child(come(text, prose(text.clone(), size, WHITE)))
+                .children(effect.map(|e| come(&e, prose(e.clone(), 21., TEXT).mt(u(4.)))))
         });
         let side = match turn.marks_last {
             true => side.children(chosen).children(marks),
@@ -508,7 +515,7 @@ impl App {
                         .child(
                             div()
                                 .child(label(naming.label, 18., MUTED))
-                                .child(prose(name, size, color)),
+                                .child(come(&name, prose(name.clone(), size, color))),
                         )
                         .child(button.child(label(does, 19., TEXT))),
                 )
@@ -538,10 +545,12 @@ impl App {
             (turn.victims.iter()).partition(|(name, _)| Some(name) == other);
         let alone = matches!(victims.as_slice(), [(only, _)] if Some(only) == chosen);
         let victims = victims.into_iter().map(|victim| fate(victim, alone));
-        let side = side.children(
-            (!turn.victims.is_empty())
-                .then(|| div().flex().flex_col().gap(u(10.)).children(victims)),
-        );
+        let side = side.children((!turn.victims.is_empty()).then(|| {
+            come(
+                "victims",
+                div().flex().flex_col().gap(u(10.)).children(victims),
+            )
+        }));
         let side = side.children(turn.instead.as_ref().map(|instead| {
             let (text, color) = match &instead.on {
                 Some(name) => (name.clone(), WHITE),
@@ -549,18 +558,19 @@ impl App {
             };
             let size = fit(&text, 32., SIDE, window).max(23.);
             let others = others.into_iter().map(|other| fate(other, true).mt(u(10.)));
-            div()
+            let instead_of = div()
                 .flex()
                 .flex_col()
                 .child(label("Dies instead", 18., MUTED))
-                .child(prose(text, size, color))
+                .child(come(&text, prose(text.clone(), size, color)))
                 .children(
                     instead
                         .effect
                         .clone()
                         .map(|e| prose(e, 21., TEXT).mt(u(4.))),
                 )
-                .children(others)
+                .children(others);
+            come("instead", instead_of)
         }));
         let side = side.children((!turn.heirs.is_empty()).then(|| {
             let heirs = turn.heirs.iter().map(|name| {
@@ -573,12 +583,13 @@ impl App {
                     .h(u(64.))
                     .child(line(name.clone(), size, if on { GOLD } else { TEXT }))
             });
-            div()
+            let heirs = div()
                 .flex()
                 .flex_col()
                 .gap(u(10.))
                 .child(label("Who becomes the Imp?", 20., TEXT))
-                .child(div().flex().gap(u(10.)).children(heirs))
+                .child(div().flex().gap(u(10.)).children(heirs));
+            come("heirs", heirs)
         }));
 
         let small = |text: &String, color| {
@@ -592,11 +603,8 @@ impl App {
         ];
         let any = facts.iter().any(Option::is_some);
         let side = side.children(any.then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(u(3.))
-                .children(facts.into_iter().flatten())
+            let facts = facts.into_iter().flatten();
+            come("facts", div().flex().flex_col().gap(u(3.)).children(facts))
         }));
 
         let side = side.children((!turn.choices.is_empty()).then(|| self.render_answers(turn)));
@@ -660,6 +668,8 @@ impl App {
                     let color = if choice.on { GOLD } else { 0xc9aeab };
                     let size = if tall { 58. } else { 40. };
                     let height = (size * 1.2_f32).round();
+                    let ring = format!("{} {} {}", turn.title, turn.sub, choice.text);
+                    let ring = self.ring(&ring, choice.on);
                     self.button(Act::Answer(choice.answer.clone()))
                         .flex_1()
                         .flex_col()
@@ -668,10 +678,8 @@ impl App {
                             line(choice.text.clone(), size, color)
                                 .relative()
                                 .line_height(u(height))
-                                .children(choice.on.then(|| {
-                                    marks::ring(GOLD)
-                                        .absolute()
-                                        .left(u(-26.))
+                                .children(ring.map(|ring| {
+                                    ring.left(u(-26.))
                                         .right(u(-26.))
                                         .top(u(-5.))
                                         .h(u(height + 14.))
@@ -819,7 +827,7 @@ impl App {
                 self.character_cell(character, act, on, CELL, window, cx)
             })
             .collect();
-        div()
+        let choices = div()
             .pt(u(14.))
             .pl(u(26.))
             .pr(u(24.))
@@ -833,7 +841,8 @@ impl App {
                     .flex_col()
                     .gap(u(14.))
                     .children(in_rows(6, choices)),
-            )
+            );
+        self.come(name, choices)
     }
 
     /// Along the bottom of a sheet, which has no row at the top: that the last
@@ -847,10 +856,11 @@ impl App {
         let what = format!("{} did not work", failed.what);
         let size = fit(&what, 21., 350., window);
         let why = fit_label(&failed.why, 17., 350., window);
+        let up = self.motion.enter("trouble", "", ARRIVE);
         let bar = div()
             .absolute()
             .left_0()
-            .bottom_0()
+            .bottom(u(-84. * (1. - up)))
             .w(u(ROOM))
             .h(u(84.))
             .px(u(26.))
@@ -872,11 +882,12 @@ impl App {
     /// Along the bottom while the server can't be reached.
     pub(super) fn render_lost(&self) -> Option<impl IntoElement + use<>> {
         let reason = self.game()?.lost.clone()?;
+        let up = self.motion.enter("lost", "", ARRIVE);
         Some(
             div()
                 .absolute()
                 .left_0()
-                .bottom_0()
+                .bottom(u(-54. * (1. - up)))
                 .w(u(theme::STAGE))
                 .h(u(54.))
                 .pl(u(26.))

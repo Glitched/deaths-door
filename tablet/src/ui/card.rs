@@ -3,8 +3,8 @@
 
 use gpui::{Context, Div, FontWeight, IntoElement, Window, div, img, prelude::*, rgb};
 
-use super::circle::Layout;
 use super::icons::{Scale, Tone};
+use super::motion::{ARRIVE, SEAT};
 use super::theme::{BRIGHT, HEIGHT, MAIN, MAIN_PRESSED, WHITE, WIDTH, fit, label, line, title, u};
 use super::turn::{self, Face, Part};
 use super::{Act, App, marks};
@@ -107,12 +107,23 @@ impl App {
         };
         let held = self.held(&Act::Card, cx);
         if held.is_some() {
-            window.request_animation_frame();
+            self.motion.stir();
         }
+        let part = self.motion.enter("face", "", ARRIVE.lasting(0.36));
+        // It goes as the hold goes on, and comes back when that is given up.
+        let gone = held.map_or(0., |at| 0.2 + 0.6 * at);
+        let gone = self.motion.follow("gone", "", gone, SEAT.to_within(0.01));
         div()
             .size_full()
             .relative()
-            .child(shown.when(held.is_some(), |card| card.opacity(0.3)))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .top(u(16. * (1. - part)))
+                    .opacity(1. - gone.clamp(0., 1.))
+                    .child(shown),
+            )
             .children(held.map(|at| {
                 marks::dial(at, 10., BRIGHT)
                     .absolute()
@@ -158,7 +169,7 @@ impl App {
             seat.effects = player.reminders.iter().map(|r| r.name.clone()).collect();
             seat.whole = true;
         }
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         div().size_full().relative().child(
             div()
                 .absolute()
@@ -166,13 +177,7 @@ impl App {
                 .top(u(24.))
                 .w(u(super::theme::STAGE))
                 .h(u(888.))
-                .child(super::circle::seats(
-                    layout,
-                    seats,
-                    &self.icons,
-                    &self.targets,
-                    window,
-                )),
+                .child(self.circle(layout, seats, window)),
         )
     }
 
@@ -206,14 +211,10 @@ impl App {
     }
 
     /// Nothing to see, until it is held.
-    pub(super) fn render_cover(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    pub(super) fn render_cover(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let held = self.held(&Act::Covered, cx);
         if held.is_some() {
-            window.request_animation_frame();
+            self.motion.stir();
         }
         div()
             .size_full()

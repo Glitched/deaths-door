@@ -14,6 +14,8 @@ use super::tracking::widen;
 /// The size the screens are drawn for. Other windows show the same, scaled.
 pub const WIDTH: f32 = 1356.;
 pub const HEIGHT: f32 = 960.;
+/// The row at the top of most screens.
+pub const TOP: f32 = 72.;
 /// The left part, which holds the circle.
 pub const STAGE: f32 = 900.;
 /// The width of the text on the right.
@@ -41,7 +43,10 @@ pub const BUTTON_PRESSED: u32 = 0x4a1013;
 pub const BUTTON_OFF: u32 = 0x140405;
 pub const SELECTED: u32 = 0x3a2c0c;
 pub const MAIN: u32 = 0xa00d0a;
+pub const SELECTED_PRESSED: u32 = 0x5e4713;
 pub const MAIN_PRESSED: u32 = 0xc81712;
+/// The main button before it takes presses.
+pub const MAIN_WAITING: u32 = 0x5c0908;
 pub const OUTLINE: u32 = 0x96504a;
 
 // Colours for reminders, told apart at a glance on black. None is red or gold,
@@ -94,6 +99,15 @@ const BOOK: &str = "Spectral";
 /// Whatever is small: the thin strokes of the others break up.
 pub const LABEL: &str = "Source Sans 3";
 const TITLE_FACE: &str = "IM FELL Double Pica";
+
+/// `part` of the way from one colour to another.
+pub fn mix(from: u32, to: u32, part: f32) -> u32 {
+    let channel = |shift: u32| {
+        let [from, to] = [from, to].map(|color| (color >> shift & 0xff) as f32);
+        ((from + (to - from) * part).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
 
 /// A length on the 1356 x 960 screen. It is in rems, and the window sets the
 /// rem to fit, so everything scales together.

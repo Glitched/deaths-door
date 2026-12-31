@@ -5,12 +5,13 @@ use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 
 use gpui::{
-    Bounds, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas, fill, point, px, rgb,
-    size,
+    Bounds, ContentMask, IntoElement, PathBuilder, Pixels, Point, Rgba, Styled, Window, canvas,
+    fill, point, px, rgb, size,
 };
 
 use crate::qr::Code;
 
+use super::motion::Drawn;
 use super::theme::{FAINT, GOLD, GROUND, RED, WARNING, WHITE};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,7 +78,7 @@ fn trace(
     pieces: &[Piece],
     mut pen: PathBuilder,
     place: impl Fn([f32; 2]) -> Point<Pixels>,
-    color: u32,
+    color: Rgba,
     window: &mut Window,
 ) {
     for piece in pieces {
@@ -89,7 +90,7 @@ fn trace(
         }
     }
     if let Ok(path) = pen.build() {
-        window.paint_path(path, rgb(color));
+        window.paint_path(path, color);
     }
 }
 
@@ -155,8 +156,14 @@ pub fn raised() -> impl IntoElement + Styled {
         |bounds, _, window, _| {
             let place = |[x, y]: [f32; 2]| stretch(bounds, [108., 156.])([x + 4., y + 6.]);
             let thin = px(2.6 * f32::from(bounds.size.width) / 108.);
-            trace(&RAISED, PathBuilder::fill(), place, GOLD, window);
-            trace(&KNUCKLES, PathBuilder::stroke(thin), place, GROUND, window);
+            trace(&RAISED, PathBuilder::fill(), place, rgb(GOLD), window);
+            trace(
+                &KNUCKLES,
+                PathBuilder::stroke(thin),
+                place,
+                rgb(GROUND),
+                window,
+            );
         },
     )
 }
@@ -190,14 +197,15 @@ pub fn sign(plus: bool) -> impl IntoElement + Styled {
 }
 
 /// A count scratched on a wall, every fifth through the four before it. Up to
-/// ten of them in 330 by 76.
-pub fn tally(count: usize, color: u32) -> impl IntoElement + Styled {
+/// ten of them in 330 by 76. The last may be only partly there.
+pub fn tally(count: f32, color: u32) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let place = stretch(bounds, [330., 76.]);
-            for i in 0..count {
+            for i in 0..count.ceil() as usize {
                 let left = (i / 5) as f32 * 150.;
+                let part = (count - i as f32).min(1.);
                 // Each a little different.
                 let w = (i as f32 * 2.3).sin() * 3.;
                 let corners: &[[f32; 2]] = if i % 5 < 4 {
@@ -205,8 +213,8 @@ pub fn tally(count: usize, color: u32) -> impl IntoElement + Styled {
                     &[
                         [x + 20. + w, 6. + w],
                         [x + 25. + w, 5. + w],
-                        [x + 23. - w, 70. + w],
-                        [x + 20.5 - w, 71. - w],
+                        [x + 23. - w, 5. + 65. * part + w],
+                        [x + 20.5 - w, 6. + 65. * part - w],
                     ]
                 } else {
                     &[
@@ -217,7 +225,7 @@ pub fn tally(count: usize, color: u32) -> impl IntoElement + Styled {
                         [60., 40.],
                         [2., 61.],
                     ]
-                    .map(|[x, y]| [left + x, y])
+                    .map(|[x, y]| [left + x * part, 58. + (y - 58.) * part])
                 };
                 let mut pen = PathBuilder::fill();
                 pen.add_polygon(
@@ -233,26 +241,30 @@ pub fn tally(count: usize, color: u32) -> impl IntoElement + Styled {
 }
 
 /// A short stroke for each that is needed: gold once there, red when it is one
-/// too many.
-pub fn strokes(have: usize, need: usize) -> impl IntoElement + Styled {
+/// too many. The last may be only partly there.
+pub fn strokes(have: f32, need: usize) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let unit = unit(window);
-            for i in 0..have.max(need) {
-                let color = match (i >= need, i < have) {
-                    (true, _) => WARNING,
-                    (_, true) => GOLD,
-                    _ => 0x4d3d3a,
-                };
+            for i in 0..need.max(have.ceil() as usize) {
+                let part = (have - i as f32).clamp(0., 1.);
                 let lean = [4_f32, -3., 6., -5., 3.][i % 5].to_radians().sin() * 10.;
                 let x = 1.5 + i as f32 * 10.;
                 let at = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
-                let mut pen = PathBuilder::stroke(px(3. * unit));
-                pen.move_to(at(x + lean, 0.));
-                pen.line_to(at(x - lean, 20.));
-                if let Ok(path) = pen.build() {
-                    window.paint_path(path, rgb(color));
+                let mut stroke = |part: f32, color| {
+                    let mut pen = PathBuilder::stroke(px(3. * unit));
+                    pen.move_to(at(x + lean, 0.));
+                    pen.line_to(at(x + lean * (1. - 2. * part), 20. * part));
+                    if let Ok(path) = pen.build() {
+                        window.paint_path(path, rgb(color));
+                    }
+                };
+                if i < need && part < 1. {
+                    stroke(1., 0x4d3d3a);
+                }
+                if part > 0. {
+                    stroke(part, if i < need { GOLD } else { WARNING });
                 }
             }
         },
@@ -324,23 +336,103 @@ impl Oval {
 }
 
 /// The circle round a chosen name. Fills whatever it is placed over.
-pub fn ring(color: u32) -> impl IntoElement + Styled {
+pub fn ring(color: u32, drawn: Drawn) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let pen = PathBuilder::stroke(px(2.5 * unit(window)));
-            trace(&RING, pen, stretch(bounds, [160., 60.]), color, window);
+            let place = stretch(bounds, [160., 60.]);
+            let color = rgb(color).opacity(drawn.ink);
+            if drawn.part >= 1. {
+                trace(&RING, pen, place, color, window);
+            } else {
+                trace(&upto(&RING, drawn.part), pen, place, color, window);
+            }
         },
     )
 }
 
 /// The scratch through a dead player's name.
-pub fn strike() -> impl IntoElement + Styled {
-    filled(&STRIKE, [100., 16.], RED)
+pub fn strike(drawn: Drawn) -> impl IntoElement + Styled {
+    scratched(&STRIKE, [100., 16.], RED, drawn)
 }
 
-pub fn underline(color: u32) -> impl IntoElement + Styled {
-    filled(&UNDERLINE, [100., 8.], color)
+pub fn underline(color: u32, drawn: Drawn) -> impl IntoElement + Styled {
+    scratched(&UNDERLINE, [100., 8.], color, drawn)
+}
+
+/// A filled shape, drawn from the left.
+fn scratched(
+    pieces: &'static LazyLock<Vec<Piece>>,
+    view: [f32; 2],
+    color: u32,
+    drawn: Drawn,
+) -> impl IntoElement + Styled {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut so_far = bounds;
+            so_far.size.width = bounds.size.width * drawn.part;
+            let mask = (drawn.part < 1.).then_some(ContentMask { bounds: so_far });
+            let color = rgb(color).opacity(drawn.ink);
+            window.with_content_mask(mask, |window| {
+                let place = stretch(bounds, view);
+                trace(pieces, PathBuilder::fill(), place, color, window);
+            });
+        },
+    )
+}
+
+/// The first `part` of a line, by its length.
+fn upto(pieces: &[Piece], part: f32) -> Vec<Piece> {
+    let mix = |a: [f32; 2], b: [f32; 2], t: f32| [0, 1].map(|i| a[i] + (b[i] - a[i]) * t);
+    // The curve from `at`, cut off at `t`.
+    let cut = |at, [a, b, c]: [[f32; 2]; 3], t| {
+        let (start, middle, end) = (mix(at, a, t), mix(a, b, t), mix(b, c, t));
+        let (first, second) = (mix(start, middle, t), mix(middle, end, t));
+        [start, first, mix(first, second, t)]
+    };
+    let away = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let length = |at, piece: &Piece| match *piece {
+        Piece::Move(_) | Piece::Close => 0.,
+        Piece::Line(to) => away(at, to),
+        Piece::Curve(curve) => {
+            let points = (0..=12).map(|i| cut(at, curve, i as f32 / 12.)[2]);
+            let points: Vec<_> = points.collect();
+            points.windows(2).map(|two| away(two[0], two[1])).sum()
+        }
+    };
+    let end = |at, piece: &Piece| match *piece {
+        Piece::Move(to) | Piece::Line(to) | Piece::Curve([.., to]) => to,
+        Piece::Close => at,
+    };
+    let mut at = [0.; 2];
+    let mut lengths = Vec::new();
+    for piece in pieces {
+        lengths.push(length(at, piece));
+        at = end(at, piece);
+    }
+    let mut left = lengths.iter().sum::<f32>() * part.clamp(0., 1.);
+    let mut drawn = Vec::new();
+    at = [0.; 2];
+    for (piece, length) in pieces.iter().zip(lengths) {
+        if length > left {
+            if left <= 0. {
+                break;
+            }
+            let t = left / length;
+            drawn.push(match *piece {
+                Piece::Line(to) => Piece::Line(mix(at, to, t)),
+                Piece::Curve(curve) => Piece::Curve(cut(at, curve, t)),
+                other => other,
+            });
+            break;
+        }
+        left -= length;
+        drawn.push(*piece);
+        at = end(at, piece);
+    }
+    drawn
 }
 
 /// Marks evil without relying on colour.
@@ -356,7 +448,7 @@ fn filled(pieces: &'static LazyLock<Vec<Piece>>, view: [f32; 2], color: u32) -> 
                 pieces,
                 PathBuilder::fill(),
                 stretch(bounds, view),
-                color,
+                rgb(color),
                 window,
             );
         },
@@ -371,19 +463,6 @@ pub struct Pointing {
     /// How far from the centre the fingertip is.
     pub reach: f32,
     pub size: f32,
-}
-
-impl Pointing {
-    /// The way there from `from`, the short way round. `at` runs from 0 to 1.
-    pub fn between(from: Self, to: Self, at: f32) -> Self {
-        let turn = (to.angle - from.angle + PI).rem_euclid(TAU) - PI;
-        let mix = |a: f32, b: f32| a + (b - a) * at;
-        Self {
-            angle: from.angle + turn * at,
-            reach: mix(from.reach, to.reach),
-            size: mix(from.size, to.size),
-        }
-    }
 }
 
 /// The hand, pointing out from `centre`. Fills its parent.
@@ -405,15 +484,27 @@ pub fn hand(centre: [f32; 2], pointing: Pointing) -> impl IntoElement + Styled {
             };
             let width = |w: f32| px(w * pointing.size * unit);
             // A black edge keeps it apart from what it overlaps.
-            trace(&CUFF, PathBuilder::stroke(width(6.)), place, GROUND, window);
-            trace(&CUFF, PathBuilder::fill(), place, RED, window);
-            trace(&HAND, PathBuilder::stroke(width(8.)), place, GROUND, window);
-            trace(&HAND, PathBuilder::fill(), place, RED, window);
+            trace(
+                &CUFF,
+                PathBuilder::stroke(width(6.)),
+                place,
+                rgb(GROUND),
+                window,
+            );
+            trace(&CUFF, PathBuilder::fill(), place, rgb(RED), window);
+            trace(
+                &HAND,
+                PathBuilder::stroke(width(8.)),
+                place,
+                rgb(GROUND),
+                window,
+            );
+            trace(&HAND, PathBuilder::fill(), place, rgb(RED), window);
             trace(
                 &CREASES,
                 PathBuilder::stroke(width(2.6)),
                 place,
-                GROUND,
+                rgb(GROUND),
                 window,
             );
         },
@@ -476,15 +567,18 @@ mod tests {
     }
 
     #[test]
-    fn the_hand_turns_the_short_way() {
-        let at = |angle| Pointing {
-            angle,
-            reach: 1.,
-            size: 1.,
+    fn part_of_a_line_is_as_long_as_it_says() {
+        let corner = parse("M0 0H10V10");
+        let half = [Piece::Move([0., 0.]), Piece::Line([10., 0.])];
+        assert_eq!(upto(&corner, 0.5), half);
+        let more = upto(&corner, 0.75);
+        assert_eq!(more.last(), Some(&Piece::Line([10., 5.])));
+        // A curve keeps its shape: this one is straight, at an even speed.
+        let curve = parse("M0 0C1 0 2 0 3 0");
+        let Some(Piece::Curve([.., [x, _]])) = upto(&curve, 0.5).pop() else {
+            panic!("it is still a curve");
         };
-        let half = Pointing::between(at(3.), at(-3.), 0.5).angle;
-        assert!((half - PI).abs() < 0.001, "{half}");
-        let end = Pointing::between(at(1.), at(2.), 1.).angle;
-        assert!((end - 2.).abs() < 0.001, "{end}");
+        assert!((x - 1.5).abs() < 0.001, "{x}");
+        assert_eq!(upto(&RING, 1.).len(), RING.len());
     }
 }

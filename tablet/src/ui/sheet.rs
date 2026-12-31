@@ -12,9 +12,10 @@ use deaths_door::status_effect::{Expiry, PlayerId};
 use gpui::{Context, Div, FontWeight, StatefulInteractiveElement, Window, div, prelude::*, rgba};
 
 use super::characters::Cell;
-use super::circle::{self, Layout};
+use super::circle;
 use super::compose::Compose;
 use super::field::Field;
+use super::motion::LIGHT;
 use super::night::sets_up;
 use super::play::{Over, Shot};
 use super::theme::{
@@ -23,7 +24,7 @@ use super::theme::{
 };
 use super::today::{Page, known_alive};
 use super::turn::{self, Edit, brief, polish, short};
-use super::{Act, App, marks};
+use super::{Act, App};
 
 /// They are told they are something else.
 pub const UNAWARE: [&str; 2] = ["Drunk", "Lunatic"];
@@ -92,9 +93,9 @@ impl App {
                 shown.act = Some(Act::Sheet(id));
             }
         }
-        let layout = Layout::beside_sheet(seats.len());
+        let layout = self.beside_sheet(seats.len());
         let hand = layout.point_at(seat, seats.len(), &player.name, window);
-        let hand = hand.filter(|_| night);
+        let hand = self.point(layout, hand.filter(|_| night));
         let alive = game.players.iter();
         let alive = alive.filter(|p| {
             if night {
@@ -114,15 +115,9 @@ impl App {
             .w(u(620.))
             .h_full()
             .flex_none()
-            .child(circle::seats(
-                layout,
-                seats,
-                &self.icons,
-                &self.targets,
-                window,
-            ))
-            .children(hand.map(|at| marks::hand(layout.centre, at).absolute().inset_0()))
-            .child(circle::middle(layout, name, 74., alive));
+            .child(self.circle(layout, seats, window))
+            .children(hand)
+            .child(circle::middle(layout, name, alive));
 
         let right = div()
             .flex_1()
@@ -169,8 +164,17 @@ impl App {
                     .child(main.max_w(u(468.)))
             }
         };
+        // It comes in as the circle makes room, once there is some.
+        let aside = self.motion.at("aside").unwrap_or(1.);
+        let room = ((aside - 0.55) / 0.4).clamp(0., 1.);
+        let about = format!("{id} {:?}", self.game().map(|play| &play.leaf));
+        let new = self.motion.is_new("sheet", "");
+        let turned = self.motion.enter_unless(new, "leaf", about, LIGHT);
         div().size_full().flex().child(left).child(
             div()
+                .relative()
+                .left(u(70. * (1. - aside)))
+                .opacity(room * turned)
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -191,17 +195,12 @@ impl App {
     ) -> Div {
         let toggle = |act: Act, text: &'static str, on: bool| {
             let color = if on { GOLD } else { 0xc9aeab };
-            self.button(act)
-                .w(u(110.))
-                .h(u(64.))
-                .child(line(text, 22., color).relative().children(on.then(|| {
-                    marks::ring(GOLD)
-                        .absolute()
-                        .left(u(-17.))
-                        .right(u(-17.))
-                        .top(u(-5.))
-                        .h(u(40.))
-                })))
+            let ring = self.ring(&format!("{} {text}", player.id), on);
+            self.button(act).w(u(110.)).h(u(64.)).child(
+                line(text, 22., color).relative().children(
+                    ring.map(|ring| ring.left(u(-17.)).right(u(-17.)).top(u(-5.)).h(u(40.))),
+                ),
+            )
         };
         // By day a death that isn't announced yet stays off it.
         let alive = if night {

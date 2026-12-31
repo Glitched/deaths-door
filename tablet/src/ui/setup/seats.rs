@@ -5,12 +5,12 @@ use gpui::{Context, Div, Window, div, img, prelude::*};
 
 use crate::qr::Code;
 
-use super::super::circle::{self, Layout, Seat};
+use super::super::circle::Seat;
 use super::super::icons::{Scale, Tone};
-use super::super::start::frame;
+use super::super::motion::{ARRIVE, LIGHT};
 use super::super::theme::{
-    BRIGHT, GOLD, MUTED, SIDE, TEXT, WHITE, WIDTH, balanced, blood, fit, headline, label, line,
-    title, u,
+    self, BRIGHT, GOLD, MUTED, SIDE, TEXT, WHITE, WIDTH, balanced, blood, fit, headline, label,
+    line, title, u,
 };
 use super::super::turn::{self, polish};
 use super::super::{Act, App, marks};
@@ -148,7 +148,7 @@ impl App {
         div()
             .size_full()
             .relative()
-            .child(frame(top, left, right, buttons))
+            .child(self.frame(top, left, right, buttons))
             .children(self.render_lost())
     }
 
@@ -172,7 +172,7 @@ impl App {
         let held = drag
             .as_ref()
             .map(|drag| (seating[drag.to].clone(), drag.at));
-        let layout = Layout::stage(seating.len());
+        let layout = self.stage(seating.len());
 
         let (say, quiet, button) = match (&held, &lifted, &moved) {
             (Some((name, _)), ..) => (
@@ -202,19 +202,15 @@ impl App {
         let pointing = seat
             .filter(|_| button.is_none())
             .and_then(|seat| layout.point_at(seat, seating.len(), &seating[seat], window));
-        let hand = self.hand(pointing, window, cx);
+        let hand = self.point(layout, pointing);
 
         let belong: Vec<(String, [f32; 2])> = seating
             .iter()
             .enumerate()
             .map(|(seat, name)| (name.clone(), layout.seat(seat, seating.len())))
             .collect();
-        let now = cx.background_executor().now();
-        let Some(setup) = self.game_mut().and_then(|game| game.setup_mut()) else {
-            return div();
-        };
         let at_finger = held.as_ref().map(|(name, at)| (name.as_str(), *at));
-        let places = setup.glide.places(&belong, at_finger, now, window);
+        let places = self.places(layout, &belong, at_finger);
         let shown = belong.into_iter().zip(places).map(|((name, _), at)| {
             let player = state.base.players.iter().find(|p| p.name == name);
             let player = player.filter(|_| roles);
@@ -263,14 +259,8 @@ impl App {
             )
             .children(button);
         div()
-            .child(circle::seats(
-                layout,
-                shown,
-                &self.icons,
-                &self.targets,
-                window,
-            ))
-            .children(hand.map(|at| marks::hand(layout.centre, at).absolute().inset_0()))
+            .child(self.circle(layout, shown, window))
+            .children(hand)
             .child(middle)
     }
 
@@ -290,21 +280,39 @@ impl App {
         self.mean("reveal code".into(), cx);
         let address = page.trim_start_matches("http://").to_string();
         let size = fit(&address, 44., 1200., window);
-        div()
-            .size_full()
-            .relative()
+        // It grows out of the small one that was tapped.
+        const LARGE: [f32; 3] = [(WIDTH - 660.) / 2., 50., 660.];
+        let part = self.motion.enter("code", "", ARRIVE.lasting(0.34));
+        let from = self.code_from.map_or(LARGE, |small| {
+            let [x, y] = theme::on_screen(small.origin, window);
+            let [right, _] = theme::on_screen(small.bottom_right(), window);
+            [x, y, right - x]
+        });
+        let [x, y, side] = [0, 1, 2].map(|i| from[i] + (LARGE[i] - from[i]) * part);
+        let code = Code::new(page).map(|code| {
+            let code = marks::code(code).absolute().left(u(x)).top(u(y));
+            code.size(u(side))
+        });
+        let words = div()
             .flex()
             .flex_col()
             .items_center()
-            .pt(u(50.))
-            .children(Code::new(page).map(|code| marks::code(code).size(u(660.))))
+            .opacity(self.motion.enter_after(0.12, "address", "", LIGHT));
+        div()
+            .size_full()
+            .relative()
+            .pt(u(50. + 660.))
+            .children(code)
             .child(
-                line("Scan to see your role", 38., WHITE)
-                    .mt(u(26.))
-                    .line_height(u(48.)),
+                words
+                    .child(
+                        line("Scan to see your role", 38., WHITE)
+                            .mt(u(26.))
+                            .line_height(u(48.)),
+                    )
+                    .child(line(address, size, TEXT).line_height(u(56.)))
+                    .child(label("Tap anywhere to close", 19., MUTED).mt(u(14.))),
             )
-            .child(line(address, size, TEXT).line_height(u(56.)))
-            .child(label("Tap anywhere to close", 19., MUTED).mt(u(14.)))
             .child(self.targets.over(Act::Setup(Do::Code(false))))
     }
 
@@ -386,6 +394,7 @@ impl App {
         let Some(player) = player.filter(|_| handing.shown) else {
             let size = fit(name, 200., 1240., window);
             let back = self.small_button(Act::Setup(Do::StopHanding), "Back to the table");
+            let light = self.motion.enter("headline", name, LIGHT.lasting(0.3));
             return screen
                 .child(
                     div()
@@ -401,7 +410,7 @@ impl App {
                                 .h(u(230.))
                                 .flex()
                                 .items_center()
-                                .child(blood(name.clone(), size)),
+                                .child(blood(name.clone(), size).opacity(light)),
                         )
                         .child(
                             line("Make sure nobody else can see the screen.", 32., TEXT).mt(u(16.)),
@@ -443,6 +452,7 @@ impl App {
             .flex()
             .flex_col()
             .items_center()
+            .opacity(self.motion.enter("role", name, LIGHT.lasting(0.24)))
             .child(div().relative().size(u(ICON)).flex_none().children(icon))
             .child(line(head.clone(), fit(&head, 28., ROLE, window), TEXT).mt(u(14.)))
             .child(label(side, 20., TEXT).mt(u(2.)))

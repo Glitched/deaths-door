@@ -12,9 +12,10 @@ use deaths_door::routes::game::{EventOut, GameStateBase};
 use gpui::{Context, Div, Window, div, img, prelude::*};
 
 use super::icons::{Scale, Tone};
+use super::motion::{DAWN, Drawn, HAND, LIGHT};
 use super::play::Copied;
 use super::theme::{
-    DEAD, EVIL, GOLD, MUTED, SPENT, TEXT, WARNING, WHITE, fit, label, line, u, victory,
+    DEAD, EVIL, GOLD, MUTED, SPENT, TEXT, WARNING, WHITE, fit, label, line, mix, u, victory,
 };
 use super::turn::{self, polish};
 use super::{Act, App, marks};
@@ -122,37 +123,41 @@ impl App {
             if on {
                 lamp = Some([x, y]);
             }
+            // Everyone at once goes round the circle.
+            let wait = if part { 0. } else { seat as f32 * 0.035 };
+            let name = &player.name;
+            let slow = LIGHT.lasting(0.36);
+            let opened = self.motion.fade_after(wait, "revealed", name, open, slow);
+            let dimmed = self.motion.fade("dimmed", name, waiting || open, slow);
             let evil = turn::is_evil(player);
             let truth = turn::character(game, &player.true_character);
             let file = truth.map_or(player.character.icon_path.clone(), |c| c.icon_path);
             let tone = if evil { Tone::Evil } else { Tone::Bone };
-            let fade = match (open, waiting, player.is_alive) {
-                (true, ..) => 1.,
-                (_, true, _) => 0.3,
-                (.., false) => 0.5,
-                _ => 1.,
+            let toned = |plain: f32| {
+                let dim = plain + (0.3 - plain) * dimmed;
+                dim + (1. - dim) * opened
             };
+            let fade = toned(if player.is_alive { 1. } else { 0.5 });
             let picture = self.icon(&file, tone, Scale::Seat, cx).map(|image| {
                 let picture = img(image).absolute();
                 let picture = picture.left(u(-icon / 4.)).top(u(-icon / 4.));
                 picture.size(u(icon * 1.5)).opacity(fade)
             });
-            let color = match (open, waiting, player.is_alive) {
-                (true, ..) => GOLD,
-                (_, true, _) => SPENT,
-                (.., false) => DEAD,
-                _ => WHITE,
-            };
+            let color = if player.is_alive { WHITE } else { DEAD };
+            let color = mix(mix(color, SPENT, dimmed), GOLD, opened);
             let size = fit(&player.name, if small { 25. } else { 32. }, 150., window);
             let name = line(player.name.clone(), size, color)
                 .relative()
                 .line_height(u(high))
                 .children((!player.is_alive).then(|| {
-                    let strike = marks::strike().absolute().left(u(-4.)).right(u(-4.));
+                    let strike = marks::strike(Drawn::WHOLE)
+                        .absolute()
+                        .left(u(-4.))
+                        .right(u(-4.));
                     strike.top(u(high * 0.45)).h(u(12.))
                 }))
-                .children(on.then(|| {
-                    let ring = marks::ring(GOLD).absolute().left(u(-18.)).right(u(-18.));
+                .children(self.ring(&player.name, on).map(|ring| {
+                    let ring = ring.left(u(-18.)).right(u(-18.));
                     ring.top(u(-5.)).h(u(high + 10.))
                 }));
             let team = match (evil, waiting) {
@@ -199,6 +204,8 @@ impl App {
             );
         }
         let lamp = lamp.map(|[x, y]| {
+            let x = self.motion.follow("lamp x", "", x, HAND.to_within(0.1));
+            let y = self.motion.follow("lamp y", "", y, HAND.to_within(0.1));
             let glow = img(self.icons.glow.clone()).absolute();
             glow.left(u(x - 150.))
                 .top(u(y - 128.))
@@ -242,10 +249,19 @@ impl App {
             .flex()
             .flex_col()
             .items_center()
-            .child(victory(wins, 190., evil))
-            .child(line(why, 26., WHITE))
-            .child(line(now, 32., color).mt(u(24.)))
-            .child(label(about, 20., MUTED));
+            // Who won, and only then why.
+            .child(victory(wins, 190., evil).opacity(self.motion.enter("won", wins, DAWN)))
+            .child(line(why, 26., WHITE).opacity(self.motion.enter_after(0.5, "why", wins, DAWN)))
+            .child(
+                div()
+                    .mt(u(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .opacity(self.motion.enter("now", &now, LIGHT.lasting(0.3)))
+                    .child(line(now, 32., color))
+                    .child(label(about, 20., MUTED)),
+            );
 
         let staying = game.players.iter();
         let staying = staying.filter(|p| p.character.category != CharacterType::Traveler);

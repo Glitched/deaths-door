@@ -1,0 +1,12 @@
+#!/bin/zsh
+# film NAME...: what `Rig::film` took under each name, six frames in a row, in
+# target/film.png. Needs ffmpeg.
+cd "${0:a:h}/target/out" || exit 1
+inputs=() row="" n=0
+for name in "$@"; do
+  for i in {0..5}; do inputs+=(-i $name-$i.png); done
+done
+count=$(($# * 6))
+for i in {0..$((count - 1))}; do row+="[$i]scale=640:-1,pad=iw+6:ih+6:0:0:gray[p$i];"; done
+for i in {0..$((count - 1))}; do row+="[p$i]"; done
+ffmpeg -y -loglevel error $inputs -filter_complex "${row}xstack=inputs=${count}:grid=6x$#" ../film.png

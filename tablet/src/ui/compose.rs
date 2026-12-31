@@ -9,13 +9,12 @@ use deaths_door::status_effect::PlayerId;
 use gpui::{Context, Div, Window, div, prelude::*, rgb};
 
 use super::characters::Cell;
-use super::start::frame;
 use super::theme::{
     BRIGHT, GOLD, MUTED, SIDE, TEXT, WIDTH, fit, fit_label, headline, in_rows, label, line, prose,
     title, u,
 };
 use super::turn::{self, Edit, Face, list, pictures, polish, text};
-use super::{Act, App, marks};
+use super::{Act, App};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -284,7 +283,7 @@ impl App {
         let top = top
             .child(title(night, 52.))
             .child(label("A card of your own", 20., MUTED).ml(u(18.)));
-        frame(top, left, right, buttons)
+        self.frame(top, left, right, buttons)
     }
 
     /// What goes on the card.
@@ -352,10 +351,10 @@ impl App {
             let on = new == *compose;
             let color = if on { GOLD } else { 0xc9aeab };
             self.button(Act::Compose(new)).flex_1().h(u(128.)).child(
-                line(text, 58., color).relative().children(on.then(|| {
-                    let ring = marks::ring(GOLD).absolute();
-                    ring.left(u(-26.)).right(u(-26.)).top(u(-4.)).h(u(84.))
-                })),
+                line(text.clone(), 58., color).relative().children(
+                    self.ring(&format!("card {text}"), on)
+                        .map(|ring| ring.left(u(-26.)).right(u(-26.)).top(u(-4.)).h(u(84.))),
+                ),
             )
         });
         div()

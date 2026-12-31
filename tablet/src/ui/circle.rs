@@ -7,10 +7,11 @@ use std::sync::Arc;
 use gpui::{Div, FontWeight, IntoElement, RenderImage, Window, div, img, prelude::*, rgb};
 
 use super::marks::{self, Oval, Pointing};
+use super::motion::{LIGHT, Motion, PEN, RAISE, ROOM, SLASH};
 use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, line, u};
 use super::touch::Targets;
 use super::turn::{brief, polish, short};
-use super::{Act, icons::Icons};
+use super::{Act, App, icons::Icons};
 
 /// How seats are laid out in an area, in design units.
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +31,8 @@ pub struct Layout {
     up: f32,
     /// The least room between the hand and the middle's text, across and down.
     clear: [f32; 2],
+    /// The size of the phase in the middle.
+    title: f32,
 }
 
 impl Layout {
@@ -49,6 +52,7 @@ impl Layout {
                 touch: [140., 132.],
                 up: 66.,
                 clear: [204., 114.],
+                title: 88.,
             }
         } else {
             Self {
@@ -64,6 +68,7 @@ impl Layout {
                 touch: [160., 152.],
                 up: 81.,
                 clear: [204., 114.],
+                title: 88.,
             }
         };
         // An odd number puts a seat right at the top.
@@ -90,6 +95,36 @@ impl Layout {
             touch: [pick(120., 92.), pick(132., 96.)],
             up: pick(66., 48.),
             clear: [150., 108.],
+            title: 74.,
+        }
+    }
+
+    /// Moved down the screen, or up.
+    fn down(mut self, by: f32) -> Self {
+        self.centre[1] += by;
+        self
+    }
+
+    /// `part` of the way to another.
+    fn towards(&self, to: &Self, part: f32) -> Self {
+        let mix = |from: f32, to: f32| from + (to - from) * part;
+        let both = |from: [f32; 2], to: [f32; 2]| [mix(from[0], to[0]), mix(from[1], to[1])];
+        // Letters are drawn anew for each size, so there are only a few.
+        let text = |from, to| (mix(from, to) * 2.).round() / 2.;
+        Self {
+            centre: both(self.centre, to.centre),
+            radius: both(self.radius, to.radius),
+            power: mix(self.power, to.power),
+            icon: mix(self.icon, to.icon),
+            name: text(self.name, to.name),
+            name_width: mix(self.name_width, to.name_width),
+            name_height: mix(self.name_height, to.name_height),
+            small: text(self.small, to.small),
+            small_height: mix(self.small_height, to.small_height),
+            touch: both(self.touch, to.touch),
+            up: mix(self.up, to.up),
+            clear: both(self.clear, to.clear),
+            title: text(self.title, to.title),
         }
     }
 
@@ -105,6 +140,21 @@ impl Layout {
         [
             self.centre[0] + self.radius[0] * bend(angle.cos()),
             self.centre[1] + self.radius[1] * bend(angle.sin()),
+        ]
+    }
+
+    /// A place as an angle round the table and a part of the way out to it.
+    pub fn round(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let across = (x - self.centre[0]) / self.radius[0];
+        let down = (y - self.centre[1]) / self.radius[1];
+        [down.atan2(across), across.hypot(down)]
+    }
+
+    /// The other way round.
+    pub fn place(&self, [angle, out]: [f32; 2]) -> [f32; 2] {
+        [
+            self.centre[0] + self.radius[0] * out * angle.cos(),
+            self.centre[1] + self.radius[1] * out * angle.sin(),
         ]
     }
 
@@ -214,20 +264,54 @@ pub struct Seat {
     pub at: Option<[f32; 2]>,
 }
 
+impl App {
+    /// How far the circle has made room for a sheet, from 0 to 1.
+    pub(super) fn aside(&self, open: bool) -> f32 {
+        let to = f32::from(u8::from(open));
+        self.motion.follow("aside", "", to, ROOM)
+    }
+
+    /// Where everyone sits on most screens, or on the way back there.
+    pub(super) fn stage(&self, players: usize) -> Layout {
+        // A sheet has no row at the top.
+        let beside = Layout::beside_sheet(players).down(-theme::TOP);
+        Layout::stage(players).towards(&beside, self.aside(false))
+    }
+
+    /// The same beside a sheet.
+    pub(super) fn beside_sheet(&self, players: usize) -> Layout {
+        let stage = Layout::stage(players).down(theme::TOP);
+        stage.towards(&Layout::beside_sheet(players), self.aside(true))
+    }
+
+    pub(super) fn circle(&self, layout: Layout, shown: Vec<Seat>, window: &Window) -> Div {
+        seats(
+            layout,
+            shown,
+            &self.icons,
+            &self.targets,
+            &self.motion,
+            window,
+        )
+    }
+}
+
 /// Every seat, and light behind the lit ones. Fills its parent.
-pub fn seats(
+fn seats(
     layout: Layout,
     seats: Vec<Seat>,
     icons: &Icons,
     targets: &Targets,
+    motion: &Motion,
     window: &Window,
 ) -> Div {
     let players = seats.len();
     let lamps: Vec<_> = seats
         .iter()
         .enumerate()
-        .filter(|(_, seat)| seat.lit)
-        .map(|(i, seat)| {
+        .map(|(i, seat)| (i, seat, motion.fade("lamp", &seat.name, seat.lit, LIGHT)))
+        .filter(|(.., light)| *light > 0.)
+        .map(|(i, seat, light)| {
             let [x, y] = seat.at.unwrap_or_else(|| layout.seat(i, players));
             img(icons.glow.clone())
                 .absolute()
@@ -235,6 +319,7 @@ pub fn seats(
                 .top(u(y - 126.))
                 .w(u(300.))
                 .h(u(256.))
+                .opacity(light)
         })
         .collect();
     let seats = seats.into_iter().enumerate().map(|(i, seat)| {
@@ -249,7 +334,7 @@ pub fn seats(
             .h(u(h))
             .children(target)
             .child(
-                render(&layout, seat, window)
+                render(&layout, seat, motion, window)
                     .absolute()
                     .left(u(w / 2. - 100.))
                     .top(u(h / 2. - layout.up)),
@@ -261,7 +346,11 @@ pub fn seats(
 /// Between two reminders in a row.
 const GAP: f32 = 8.;
 
-fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
+fn render(layout: &Layout, seat: Seat, motion: &Motion, window: &Window) -> Div {
+    let who = seat.name.as_str();
+    // Only what is new on somebody who was there already comes in by itself.
+    let new = motion.is_new("seat", who);
+    let enter = |kind, what: String| motion.enter_unless(new, kind, what, LIGHT);
     let (notes, note_size) = notes(&seat, layout, window);
     // Without characters in between, neighbours leave a little more room.
     let more = if seat.character.is_none() { 18. } else { 0. };
@@ -290,9 +379,12 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
     // The icon makes room for more than one row, so no seat runs into the next.
     let row_height = (note_size * 1.15).round();
     let more_rows = notes.len().saturating_sub(1) as f32 * row_height;
-    let icon = (layout.icon - more_rows).max(layout.icon * 0.4);
+    let part = (1. - more_rows / layout.icon).max(0.4);
+    let icon = layout.icon * motion.follow("icon size", who, part, ROOM);
+    let fade = motion.follow("icon light", who, fade, ROOM);
     let height = layout.name_height;
     let picture = seat.icon.map(|image| {
+        let fade = fade * enter("icon", seat.name.clone());
         img(image)
             .absolute()
             .left(u(-icon / 4.))
@@ -301,11 +393,21 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
             .opacity(fade)
     });
     // In the place of the icon, which isn't shown where hands are.
-    let hand = seat.hand.then(|| {
+    let raised = motion.follow("raised", who, f32::from(u8::from(seat.hand)), RAISE);
+    let hand = (raised > 0.02).then(|| {
         let part = |size: f32| u(size * icon / 60.);
-        let hand = marks::raised().absolute().left(part(5.)).top(part(-12.));
-        hand.w(part(50.)).h(part(72.))
+        let hand = marks::raised().size_full();
+        div()
+            .absolute()
+            .left(part(5.))
+            .top(part(-12. + 34. * (1. - raised)))
+            .w(part(50.))
+            .h(part(72.))
+            .opacity(raised.min(1.))
+            .child(hand)
     });
+    let strike = motion.mark("strike", who, seat.dead, SLASH);
+    let ring = motion.mark("ring", who, seat.chosen, PEN);
     let name = div()
         .relative()
         .flex_none()
@@ -314,16 +416,16 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
         .line_height(u(height))
         .text_color(rgb(color))
         .child(name)
-        .children(seat.dead.then(|| {
-            marks::strike()
+        .children(strike.map(|drawn| {
+            marks::strike(drawn)
                 .absolute()
                 .left(u(-4.))
                 .right(u(-4.))
                 .top(u((height * 0.45).round()))
                 .h(u(12.))
         }))
-        .children(seat.chosen.then(|| {
-            marks::ring(if seat.nominated { RED } else { GOLD })
+        .children(ring.map(|drawn| {
+            marks::ring(if seat.nominated { RED } else { GOLD }, drawn)
                 .absolute()
                 .left(u(-26.))
                 .right(u(-26.))
@@ -338,6 +440,7 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
     let alone = seat.character.is_none();
     let character = seat.character.map(|character| {
         small(layout)
+            .opacity(enter("character", format!("{who} {character}")))
             .mt(u(6.))
             .flex()
             .items_center()
@@ -358,6 +461,7 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
                 let quiet = seat.quiet_note && color == MUTED;
                 div()
                     .text_color(rgb(color))
+                    .opacity(enter("note", format!("{who} {text}")))
                     .when(!quiet, |note| note.font_weight(FontWeight::MEDIUM))
                     .child(text)
             }))
@@ -473,7 +577,8 @@ fn small(layout: &Layout) -> Div {
 }
 
 /// The phase in the middle of the circle, and a line under it.
-pub fn middle(layout: Layout, name: String, size: f32, note: String) -> impl IntoElement {
+pub fn middle(layout: Layout, name: String, note: String) -> impl IntoElement {
+    let size = layout.title;
     div()
         .absolute()
         .left(u(layout.centre[0] - 150.))
@@ -499,6 +604,15 @@ mod tests {
         // Clockwise from the bottom goes left, then up.
         assert!(layout.seat(2, 12)[0] < x);
         assert!(layout.seat(6, 12)[1] < layout.centre[1] - 300.);
+    }
+
+    #[test]
+    fn a_place_is_the_same_by_its_angle() {
+        let layout = Layout::stage(9);
+        for at in [layout.seat(3, 9), [500., 200.]] {
+            let [x, y] = layout.place(layout.round(at));
+            assert!((x - at[0]).hypot(y - at[1]) < 0.01);
+        }
     }
 
     #[test]

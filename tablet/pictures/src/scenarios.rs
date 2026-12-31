@@ -2759,3 +2759,76 @@ pub fn mend(r: &mut Rig) {
     r.act(Act::Play);
     assert!(!r.alive("Ora"), "it kept up meanwhile");
 }
+
+/// Everything that moves, on film.
+pub fn motion(r: &mut Rig) {
+    use deaths_door_tablet::ui::today::View;
+    const TIMES: [u64; 6] = [0, 32, 80, 150, 260, 420];
+    r.play();
+    r.game(
+        "trouble_brewing",
+        &[
+            ("Theo", "Washerwoman"),
+            ("Ivy", "Imp"),
+            ("Sam", "Soldier"),
+            ("Pam", "Poisoner"),
+            ("Cho", "Chef"),
+            ("Mo", "Monk"),
+            ("Bart", "Butler"),
+            ("Una", "Undertaker"),
+            ("Rae", "Ravenkeeper"),
+        ],
+    );
+    r.film("m-night", Act::Play, &TIMES);
+    r.go("Poisoner");
+    r.film("m-ring", r.seat("Cho"), &TIMES);
+    r.film("m-step", Act::Main, &TIMES);
+    r.film("m-sheet", Act::Sheet(r.id("Sam")), &TIMES);
+    r.film("m-dead", Act::Alive(false), &TIMES);
+    r.film("m-close", Act::CloseSheet, &TIMES);
+    r.film("m-day", Act::Dawn, &TIMES);
+    r.film("m-dawn", Act::Main, &TIMES);
+    r.film("m-announce", Act::Main, &TIMES);
+    r.film("m-town", Act::Main, &TIMES);
+    r.film("m-peek", Act::Peek, &TIMES);
+    r.film("m-hide", Act::Peek, &TIMES);
+    r.film("m-nominate", Act::Main, &TIMES);
+    r.pick("Pam");
+    r.pick("Ivy");
+    r.main();
+    r.film("m-hand", r.seat("Cho"), &TIMES);
+    for name in ["Una", "Rae", "Mo"] {
+        r.pick(name);
+    }
+    r.film("m-counted", Act::Main, &TIMES);
+    r.act(Act::View(View::Sundown));
+    r.film("m-execute", Act::Main, &[0, 120, 300, 480, 600, 900]);
+    r.film("m-won", Act::Main, &[0, 120, 300, 480, 720, 1100]);
+    r.film("m-reveal", Act::Main, &TIMES);
+    r.film("m-next", Act::Main, &TIMES);
+    r.film("m-all", Act::RevealAll, &TIMES);
+}
+
+/// Setting up a game, on film.
+pub fn motion_setup(r: &mut Rig) {
+    use deaths_door::script_name::ScriptName;
+    const TIMES: [u64; 6] = [0, 32, 80, 150, 260, 420];
+    r.play();
+    r.act(Act::NewGame);
+    r.film("m-expect", Act::Setup(Do::Expect(1)), &TIMES);
+    r.film(
+        "m-script",
+        Act::Setup(Do::Script(ScriptName::BadMoonRising)),
+        &TIMES,
+    );
+    r.act(Act::Setup(Do::Script(ScriptName::TroubleBrewing)));
+    r.main();
+    for name in ["Ann", "Bo", "Cy", "Di", "Eve", "Flo", "Gus"] {
+        r.typed(name);
+    }
+    r.film("m-close-up", Act::Setup(Do::CloseUp), &TIMES);
+    r.main();
+    r.film("m-put", Act::Setup(Do::Put("Chef".into())), &TIMES);
+    r.film("m-fill", Act::Setup(Do::Fill), &TIMES);
+    r.film("m-about", Act::Setup(Do::About("Soldier".into())), &TIMES);
+}

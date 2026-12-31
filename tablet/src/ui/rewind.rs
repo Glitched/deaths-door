@@ -10,6 +10,7 @@ use gpui::{
 
 use super::icons::{Scale, Tone};
 use super::marks::{self, Pointing};
+use super::motion::ARRIVE;
 use super::play::{Checkpoint, Game};
 use super::story::{self, Change, Story};
 use super::theme::{
@@ -112,6 +113,15 @@ impl App {
                 .collect(),
             None => Vec::new(),
         };
+        // Earlier days and nights come from the left.
+        let turn = self.motion.turn("columns", "", from as f32, ARRIVE);
+        let columns = columns.into_iter().map(|column| {
+            let column = div().flex_1().min_w_0().h_full().flex().child(column);
+            column
+                .relative()
+                .left(u(60. * turn))
+                .opacity(1. - turn.abs() * 0.8)
+        });
         let unread = play_says(self.game().expect("it is being shown"));
         let bottom = match &story {
             Some(story) => self.rewind_bottom(game, story, picked, undone, covered, window, cx),

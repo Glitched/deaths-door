@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { type CSSProperties, useState } from "react";
 import { iconUrl } from "@/api/client";
 import type { GameState, PlayerOut } from "@/api/types";
 import { Strike } from "./Marks";
@@ -48,7 +48,7 @@ export function News({ dead, onEnd }: { dead: PlayerOut[]; onEnd: () => void }) 
       ? `${names.length > 1 ? "were" : "was"} exiled`
       : "died";
   return (
-    <div className="moment news" onAnimationEnd={(e) => e.target === e.currentTarget && onEnd()}>
+    <div className="moment news" onAnimationEnd={(e) => e.animationName === "leave" && onEnd()}>
       <Fallen names={names} />
       <p>{how}</p>
     </div>
@@ -75,6 +75,28 @@ export function Over({ state }: { state: GameState }) {
   );
 }
 
+/** How large a revealed player is, with the space round them. */
+const REVEALED = [230, 236];
+
+/** Someone revealed, who moves over as others join them. */
+function Revealed({ player, at, wait }: { player: PlayerOut; at: number[]; wait: number }) {
+  // After those already there have made room. Settled when they are revealed,
+  // whoever comes later.
+  const [delay] = useState(`${220 + wait * 90}ms`);
+  const character = player.true_character ?? player.character.name;
+  const icon = `${character.toLowerCase().replaceAll(" ", "")}.png`;
+  const translate = at.map((to, i) => `calc(${to * REVEALED[i]} * var(--u))`).join(" ");
+  return (
+    <li className={player.alignment === "evil" ? "evil" : ""} style={{ translate, animationDelay: delay }}>
+      <img src={iconUrl(icon)} alt="" />
+      <span className="name" style={{ "--size": fit(player.name, 44, 220) } as CSSProperties}>
+        {player.name}
+      </span>
+      <span className="role">{character}</span>
+    </li>
+  );
+}
+
 /** Who won and why, and who was who as the storyteller reveals them. */
 export function Ending({ state }: { state: GameState }) {
   const good = state.winner === "good";
@@ -84,26 +106,29 @@ export function Ending({ state }: { state: GameState }) {
   // In as few rows as fit, to keep them high on the wall.
   const rows = Math.max(Math.ceil(revealed.length / 8), 1);
   const columns = Math.ceil(revealed.length / rows);
+  const [shown, setShown] = useState({ now: revealed.length, before: 0 });
+  if (shown.now !== revealed.length) setShown({ now: revealed.length, before: shown.now });
+  /** Where someone is, from the middle of the top: the last row is centred too. */
+  const place = (i: number) => {
+    const row = Math.floor(i / columns);
+    const inRow = Math.min(columns, revealed.length - row * columns);
+    return [(i % columns) - inRow / 2, row];
+  };
   return (
     <div className={`moment ending ${revealed.length > 0 ? "with-players" : ""}`}>
       <h1 className={good ? "good" : ""}>{good ? "Good wins" : "Evil wins"}</h1>
       {/* The storyteller may have ruled otherwise than the rules suggest. */}
       {state.game_over?.winner === state.winner && <p>{state.game_over?.why}</p>}
       {revealed.length > 0 && (
-        <ul style={{ width: `calc(${columns * 230} * var(--u))` }}>
-          {revealed.map((player) => {
-            const character = player.true_character ?? player.character.name;
-            const icon = `${character.toLowerCase().replaceAll(" ", "")}.png`;
-            return (
-              <li key={player.name} className={player.alignment === "evil" ? "evil" : ""}>
-                <img src={iconUrl(icon)} alt="" />
-                <span className="name" style={{ "--size": fit(player.name, 44, 220) } as CSSProperties}>
-                  {player.name}
-                </span>
-                <span className="role">{character}</span>
-              </li>
-            );
-          })}
+        <ul style={{ height: `calc(${rows * REVEALED[1]} * var(--u))` }}>
+          {revealed.map((player, i) => (
+            <Revealed
+              key={player.name}
+              player={player}
+              at={place(i)}
+              wait={Math.max(i - shown.before, 0)}
+            />
+          ))}
         </ul>
       )}
     </div>

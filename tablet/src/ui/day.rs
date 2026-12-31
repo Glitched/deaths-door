@@ -8,9 +8,9 @@ use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::{GameStateBase, GameStateResponse};
 use gpui::{Context, Div, FontWeight, Window, div, img, prelude::*};
 
-use super::circle::{self, Layout, Seat};
+use super::circle::{Layout, Seat};
 use super::icons::{Scale, Tone};
-use super::start::frame;
+use super::motion::{COUNT, Drawn, LIGHT, SLASH};
 use super::theme::{
     BRIGHT, DEAD, GOLD, MUTED, TEXT, WARNING, WHITE, blood, fit, label, line, prose, title, u,
 };
@@ -173,11 +173,14 @@ impl App {
         };
         let size = fit(&name, 124., 800., window).max(40.);
         let told = next.is_none() && !today.told.is_empty();
+        let strike = told.then(|| self.motion.enter("struck", &name, SLASH.lasting(0.24)));
         let headline = if next.is_some() {
             blood(name.clone(), size)
         } else {
-            struck(&name, size, if told { DEAD } else { BRIGHT }, told)
+            struck(&name, size, if told { DEAD } else { BRIGHT }, strike)
         };
+        let light = self.motion.enter("headline", &name, LIGHT.lasting(0.4));
+        let headline = headline.opacity(light);
         let ways = next.map(|name| {
             let ways = today.ways(name).into_iter().enumerate();
             let ways = ways.map(|(i, (text, _))| {
@@ -277,7 +280,9 @@ impl App {
                     .child(self.small_button(Act::Peek, toggle)),
             );
         if shown {
-            right = right.children(self.render_notes(game, cx));
+            let notes = div().flex().flex_col().gap(u(22.));
+            let notes = notes.children(self.render_notes(game, cx));
+            right = right.child(self.come("notes", notes));
         }
         let buttons = match self.ending_buttons(game, Page::Dawn, window, cx) {
             Some(buttons) => buttons,
@@ -290,7 +295,7 @@ impl App {
             }
         };
         let day = format!("Day {}", game.day_number);
-        frame(
+        self.frame(
             self.day_top(day, "Dawn".into(), vec![self.fix_button()]),
             left,
             right,
@@ -350,28 +355,25 @@ impl App {
                 }
             }
         }
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let timer = &state.timer;
         let full = self.game().expect("it is being shown").today.timer.max(1);
         let part = timer.seconds as f32 / full as f32;
+        let part = self.motion.follow("clock", "", part, COUNT);
         let arc = layout.clock().draw(-PI / 2., TAU * part);
         let left = div()
             .child(arc.absolute().inset_0())
-            .child(circle::seats(
-                layout,
-                seats,
-                &self.icons,
-                &self.targets,
-                window,
-            ))
+            .child(self.circle(layout, seats, window))
             .child(self.render_clock(state, layout));
 
         let alive = game.living_player_count;
         let needed = game.votes_to_take_block;
-        let count = |number: String, label: &'static str| {
+        let motion = self.motion.clone();
+        let count = |number: usize, about: &'static str| {
+            let shown = line(number.to_string(), 104., WHITE).line_height(u(108.));
             div()
-                .child(line(number, 104., WHITE).line_height(u(108.)))
-                .child(line(label, 24., TEXT))
+                .child(motion.count(about, number as f32, shown))
+                .child(line(about, 24., TEXT))
         };
         let open = !game.nominations_closed;
         let votes = if needed == 1 {
@@ -394,8 +396,8 @@ impl App {
         let presets = [3, 5, 8].map(|minutes| {
             let on = full == minutes * 60;
             let text = label(format!("{minutes} min"), 20., if on { GOLD } else { TEXT });
-            let ring = on.then(|| {
-                let ring = marks::ring(GOLD).absolute().left(u(-13.)).right(u(-13.));
+            let ring = self.ring(&format!("timer {minutes}"), on).map(|ring| {
+                let ring = ring.left(u(-13.)).right(u(-13.));
                 ring.top(u(-6.)).h(u(38.))
             });
             self.button(Act::TimerSet(minutes * 60))
@@ -430,10 +432,8 @@ impl App {
                     div()
                         .flex()
                         .gap(u(48.))
-                        .child(count(alive.to_string(), "alive"))
-                        .when(open, |counts| {
-                            counts.child(count(needed.to_string(), votes))
-                        }),
+                        .child(count(alive, "alive"))
+                        .when(open, |counts| counts.child(count(needed as usize, votes))),
                 )
                 .child(prose(block, 24., color))
                 .children(
@@ -452,7 +452,11 @@ impl App {
         };
         // What to remember takes the place of what the town knows anyway.
         let right = match shown {
-            true => right.child(toggle).children(self.render_notes(game, cx)),
+            true => {
+                let notes = div().flex().flex_col().gap(u(24.));
+                let notes = notes.children(self.render_notes(game, cx));
+                right.child(toggle).child(self.come("notes", notes))
+            }
             false => public(right).child(toggle),
         };
         let buttons = match ending {
@@ -472,7 +476,7 @@ impl App {
             self.fix_button(),
             self.small_button(Act::View(View::Ending), "End the game"),
         ];
-        frame(
+        self.frame(
             self.day_top(day, String::new(), others),
             left,
             right,
@@ -563,14 +567,26 @@ impl App {
         let size = fit(&name, 124., 780., window);
         let survived = game.execution_result == Some(ExecutionResult::Survived);
         let died = game.executed_today.is_some() && !survived;
+        // The town sees the name first, and then what became of them.
+        let light = self.motion.enter("headline", &name, LIGHT.lasting(0.4));
+        let blade = SLASH.lasting(0.24);
+        let strike = died.then(|| self.motion.enter_after(0.45, "struck", &name, blade));
+        let after = self
+            .motion
+            .enter_after(0.6, "after", &name, LIGHT.lasting(0.3));
         let left = div()
             .pb(u(80.))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .child(struck(&name, size, if died { DEAD } else { TEXT }, died))
-            .child(prose(said, 32., BRIGHT).mt(u(18.)).text_center());
+            .child(struck(&name, size, if died { DEAD } else { TEXT }, strike).opacity(light))
+            .child(
+                prose(said, 32., BRIGHT)
+                    .mt(u(18.))
+                    .text_center()
+                    .opacity(after),
+            );
         let buttons = match self.ending_buttons(game, Page::Result, window, cx) {
             Some(buttons) => buttons,
             None => {
@@ -583,7 +599,7 @@ impl App {
         let end = self.small_button(Act::View(View::Ending), "End the game");
         let day = format!("Day {}, sundown", game.day_number);
         let alive = format!("{} alive", game.living_player_count);
-        frame(
+        self.frame(
             self.day_top(day, alive, vec![end]),
             left,
             div().flex_1(),
@@ -597,13 +613,16 @@ impl App {
     }
 }
 
-/// A name in large, struck through once they are dead.
-fn struck(name: &str, size: f32, color: u32, dead: bool) -> Div {
+/// A name in large, with so much of the strike through it.
+fn struck(name: &str, size: f32, color: u32, strike: Option<f32>) -> Div {
     line(name.to_string(), size, color)
         .relative()
         .line_height(u((size * 1.18).round()))
-        .children(dead.then(|| {
-            let strike = marks::strike().absolute().left(u(-12.)).right(u(-12.));
+        .children(strike.map(|part| {
+            let strike = marks::strike(Drawn::part(part))
+                .absolute()
+                .left(u(-12.))
+                .right(u(-12.));
             strike.top(u(size * 0.56)).h(u(size * 0.24))
         }))
 }

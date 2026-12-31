@@ -67,9 +67,72 @@ impl Rig {
         (size.width.into(), size.height.into(), s.into_bytes())
     }
 
+    fn moves(&self) -> bool {
+        self.cx.read_entity(&self.app, |app, _| app.is_moving())
+    }
+
+    /// Let everything come to rest, which it always must.
+    fn rest(&mut self) {
+        self.draw(4);
+        for _ in 0..60 {
+            if !self.moves() {
+                return;
+            }
+            self.tick(50);
+        }
+        panic!("something never stops moving");
+    }
+
+    /// Let some time go by, and draw what is there then.
+    fn tick(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.frame();
+    }
+
+    /// A press, and then what is on the screen after each of `times`, in
+    /// milliseconds: `target/out/{name}-0.png` and so on. `./film` shows them side by side.
+    pub fn film(&mut self, name: &str, act: Act, times: &[u64]) {
+        self.rest();
+        let place = self.cx.read_entity(&self.app, |a, _| a.find(&act));
+        match place {
+            Some(place) => {
+                self.touch(TouchPhase::Started, place.center());
+                self.tick(40);
+                self.touch(TouchPhase::Ended, place.center());
+            }
+            None => {
+                let app = self.app.clone();
+                self.cx.update(|cx| app.update(cx, |a, cx| a.act(act, cx)));
+            }
+        }
+        // The server's answer takes no time on the film.
+        self.settle();
+        let mut now = 0;
+        let mut took = Vec::new();
+        for (i, time) in times.iter().enumerate() {
+            // As often as the tablet draws.
+            while now < *time {
+                let step = (time - now).min(8);
+                let start = std::time::Instant::now();
+                self.tick(step);
+                took.push(start.elapsed());
+                now += step;
+            }
+            self.save(&format!("{name}-{i}"));
+        }
+        took.sort();
+        if let Some(most) = took.last() {
+            println!(
+                "{name}: a frame takes {:?}, {most:?} at most",
+                took[took.len() / 2]
+            );
+        }
+        self.rest();
+    }
+
     /// A picture once two in a row are the same, as icons load by themselves.
     pub fn shot(&mut self, name: &str) {
-        self.draw(4);
+        self.rest();
         let mut last = self.picture();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(12));
@@ -81,7 +144,20 @@ impl Rig {
                 break;
             }
         }
-        let (w, h, mut b) = last;
+        self.write(name, last);
+        println!(
+            "{name}: error {:?}",
+            self.cx
+                .read_entity(&self.app, |a, _| a.error().map(str::to_owned))
+        );
+    }
+
+    fn save(&mut self, name: &str) {
+        let picture = self.picture();
+        self.write(name, picture);
+    }
+
+    fn write(&self, name: &str, (w, h, mut b): (u32, u32, Vec<u8>)) {
         for p in b.as_chunks_mut::<4>().0 {
             p.swap(0, 2)
         }
@@ -94,11 +170,6 @@ impl Rig {
             image::codecs::png::FilterType::Sub,
         );
         image::ImageEncoder::write_image(png, &b, w, h, image::ExtendedColorType::Rgba8).unwrap();
-        println!(
-            "{name}: error {:?}",
-            self.cx
-                .read_entity(&self.app, |a, _| a.error().map(str::to_owned))
-        );
     }
 
     pub fn act(&mut self, act: Act) {

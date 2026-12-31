@@ -35,8 +35,8 @@ impl App {
             let act = Act::Setup(Do::Script(script));
             let color = if on || self.pressed(&act) { GOLD } else { TEXT };
             let name = line(script.display().replace("and", "&"), 32., color).relative();
-            let name = name.children(on.then(|| {
-                let ring = marks::ring(GOLD).absolute().left(u(-34.)).right(u(-34.));
+            let name = name.children(self.ring(script.display(), on).map(|ring| {
+                let ring = ring.left(u(-34.)).right(u(-34.));
                 ring.top(u(-10.)).h(u(62.))
             }));
             self.button(act)
@@ -100,7 +100,11 @@ impl App {
             .items_end()
             .justify_center()
             .gap(u(16.))
-            .child(line(seats.to_string(), 158., WHITE).line_height(u(164.)))
+            .child(self.motion.count(
+                "expected",
+                seats as f32,
+                line(seats.to_string(), 158., WHITE).line_height(u(164.)),
+            ))
             .child(
                 div()
                     .mb(u(24.))
@@ -110,6 +114,7 @@ impl App {
         let rows = split(seats).into_iter().enumerate().map(|(kind, count)| {
             let evil = kind > 1;
             let (color, ink) = if evil { (EVIL, RED) } else { (TEXT, TEXT) };
+            let scratched = self.motion.draw("tally", kind.to_string(), count as f32);
             div()
                 .h(u(100.))
                 .flex()
@@ -132,7 +137,12 @@ impl App {
                                 .when(evil, |name| name.italic()),
                         ),
                 )
-                .child(marks::tally(count, ink).w(u(330.)).h(u(76.)).flex_none())
+                .child(
+                    marks::tally(scratched, ink)
+                        .w(u(330.))
+                        .h(u(76.))
+                        .flex_none(),
+                )
         });
         let right = div()
             .flex_1()

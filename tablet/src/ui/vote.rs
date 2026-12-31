@@ -6,8 +6,8 @@ use deaths_door::game_state::{JudgeRuling, NominationOutcome};
 use deaths_door::routes::game::GameStateBase;
 use gpui::{Context, Div, Window, div, prelude::*};
 
-use super::circle::{self, Layout, Seat};
-use super::start::frame;
+use super::circle::{Layout, Seat};
+use super::motion::{COUNT, LIGHT};
 use super::theme::{
     BRIGHT, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, blood, fit, label, line, prose, u,
 };
@@ -83,7 +83,7 @@ impl App {
             _ => "",
         };
         let middle = vec![line(prompt, 28., TEXT).mt(u(10.))];
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let left = self.count_circle(layout, seats, (title, sub), middle, None, window);
 
         let (head, say) = match (&today.by, &today.who) {
@@ -168,7 +168,7 @@ impl App {
         };
         let back = vec![self.small_button(back.0, back.1)];
         let day = format!("Day {}", game.day_number);
-        frame(
+        self.frame(
             self.day_top(day, standing(game), back),
             left,
             right,
@@ -199,10 +199,10 @@ impl App {
                 seat.barred = true;
             }
         }
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let title = (who.clone(), nominated_by(&today));
         let part = reached(count.votes, count.needed);
-        let middle = tally(count.votes, count.needed);
+        let middle = self.tally(count.votes, count.needed);
         let left = self.count_circle(layout, seats, title, middle, part, window);
 
         // The town is watching, so not whose hand it is.
@@ -246,7 +246,7 @@ impl App {
         let buttons = self.day_buttons(None, count.button, true, window, cx);
         let cancel = vec![self.small_button(Act::CancelVote, "Cancel vote")];
         let day = format!("Day {}", game.day_number);
-        frame(
+        self.frame(
             self.day_top(day, standing(game), cancel),
             left,
             right,
@@ -285,7 +285,7 @@ impl App {
             }),
         };
         let mut seats = self.town(game);
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let (left, right) = match last {
             // It was taken back on another device.
             None => (
@@ -311,7 +311,7 @@ impl App {
                 }
                 let by = vote.by.map(|by| format!("Nominated by {by}"));
                 let title = (vote.who.clone(), by.unwrap_or_default());
-                let middle = tally(vote.votes, vote.needed);
+                let middle = self.tally(vote.votes, vote.needed);
                 let part = reached(vote.votes, vote.needed);
                 let left = self.count_circle(layout, seats, title, middle, part, window);
                 let (who, got) = (&vote.who, today::votes(vote.votes));
@@ -363,12 +363,22 @@ impl App {
         };
         let back = vec![self.small_button(Act::View(View::Town), "Day")];
         let day = format!("Day {}", game.day_number);
-        frame(
+        self.frame(
             self.day_top(day, standing(game), back),
             left,
             right,
             buttons,
         )
+    }
+
+    /// The number in the middle.
+    pub(super) fn tally(&self, votes: u32, needed: u32) -> Vec<Div> {
+        let color = if votes >= needed { REACHED } else { BRIGHT };
+        let number = line(votes.to_string(), 150., color).line_height(u(156.));
+        vec![
+            self.motion.count("votes", votes as f32, number),
+            line(format!("of {needed} needed"), 24., TEXT),
+        ]
     }
 
     /// The circle round a nominee, `part` of it drawn from the top.
@@ -384,8 +394,10 @@ impl App {
         let oval = layout.count();
         let [x, y] = oval.centre;
         let size = fit(&title, 76., 330., window);
+        let light = self.motion.enter("title", &title, LIGHT);
         div()
             .children(part.map(|part| {
+                let part = self.motion.follow("reached", "", part.min(1.), COUNT);
                 let turn = TAU * part.min(1.);
                 oval.draw(-PI / 2., turn).absolute().inset_0()
             }))
@@ -405,18 +417,12 @@ impl App {
                             .h(u(88.))
                             .flex()
                             .items_center()
-                            .child(blood(title, size)),
+                            .child(blood(title, size).opacity(light)),
                     )
                     .child(label(sub, 20., MUTED))
                     .children(middle),
             )
-            .child(circle::seats(
-                layout,
-                seats,
-                &self.icons,
-                &self.targets,
-                window,
-            ))
+            .child(self.circle(layout, seats, window))
     }
 }
 
@@ -444,15 +450,6 @@ fn nominated_by(today: &Today) -> String {
 /// How much of the ring to draw.
 fn reached(votes: u32, needed: u32) -> Option<f32> {
     Some(votes as f32 / needed.max(1) as f32)
-}
-
-/// The number in the middle.
-pub(super) fn tally(votes: u32, needed: u32) -> Vec<Div> {
-    let color = if votes >= needed { REACHED } else { BRIGHT };
-    vec![
-        line(votes.to_string(), 150., color).line_height(u(156.)),
-        line(format!("of {needed} needed"), 24., TEXT),
-    ]
 }
 
 /// The right side, with a line on what is happening and one on what to do.

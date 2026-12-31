@@ -7,7 +7,6 @@ use deaths_door::script_name::ScriptName;
 use gpui::{Div, Window, div, prelude::*};
 
 use super::play::Game;
-use super::start::with_title;
 use super::theme::{BRIGHT, MUTED, SIDE, TEXT, WHITE, balanced, fit, line, prose, u};
 use super::{Act, App};
 
@@ -127,6 +126,6 @@ impl App {
             let main = self.main_button(game.tv_main(), text, String::new(), true, 30.);
             div().children(second).child(div().flex().child(main))
         });
-        with_title(left, right, buttons.unwrap_or_else(|| div().h(u(124.))))
+        self.with_title(left, right, buttons.unwrap_or_else(|| div().h(u(124.))))
     }
 }

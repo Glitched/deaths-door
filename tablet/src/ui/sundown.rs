@@ -5,8 +5,6 @@ use deaths_door::alignment::Alignment;
 use deaths_door::routes::game::GameStateBase;
 use gpui::{Context, Div, Window, div, prelude::*};
 
-use super::circle::Layout;
-use super::start::frame;
 use super::theme::{
     BRIGHT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, blood, fit, label, line, prose, u,
 };
@@ -208,7 +206,7 @@ impl App {
         let back = vec![self.small_button(Act::View(View::Town), "Day")];
         let day = format!("Day {}, sundown", game.day_number);
         let alive = format!("{} alive", game.living_player_count);
-        frame(self.day_top(day, alive, back), left, right, buttons)
+        self.frame(self.day_top(day, alive, back), left, right, buttons)
     }
 
     /// Executing someone the votes don't say, nominated or not.
@@ -225,7 +223,7 @@ impl App {
                 seat.act = None;
             }
         }
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let title = ("Who?".to_string(), String::new());
         let left = self.count_circle(layout, seats, title, Vec::new(), None, window);
         let right = side(
@@ -238,7 +236,7 @@ impl App {
         let back = vec![self.small_button(Act::View(View::Sundown), "Sundown")];
         let day = format!("Day {}, sundown", game.day_number);
         let alive = format!("{} alive", game.living_player_count);
-        frame(self.day_top(day, alive, back), left, right, buttons)
+        self.frame(self.day_top(day, alive, back), left, right, buttons)
     }
 
     /// Saying who has won, whatever the game looks like.
@@ -282,7 +280,7 @@ impl App {
         };
         let back = vec![self.small_button(Act::View(View::Town), "Day")];
         let day = format!("Day {}", game.day_number);
-        frame(self.day_top(day, String::new(), back), left, right, buttons)
+        self.frame(self.day_top(day, String::new(), back), left, right, buttons)
     }
 
     /// Whose hands were up in an earlier vote.
@@ -325,12 +323,12 @@ impl App {
         let needed = nomination.map_or(0, |n| n.threshold);
         let by = nomination.and_then(|n| n.nominator.as_ref());
         let sub = by.map(|by| format!("Nominated by {by}"));
-        let layout = Layout::stage(seats.len());
+        let layout = self.stage(seats.len());
         let left = self.count_circle(
             layout,
             seats,
             (who.clone(), sub.unwrap_or_default()),
-            super::vote::tally(count, needed),
+            self.tally(count, needed),
             None,
             window,
         );
@@ -343,6 +341,6 @@ impl App {
         let buttons = self.day_buttons(cancel, "Save the vote".into(), true, window, cx);
         let day = format!("Day {}, sundown", game.day_number);
         let alive = format!("{} alive", game.living_player_count);
-        frame(self.day_top(day, alive, Vec::new()), left, right, buttons)
+        self.frame(self.day_top(day, alive, Vec::new()), left, right, buttons)
     }
 }

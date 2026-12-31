@@ -15,13 +15,13 @@ use deaths_door::night_info::NightStepOut;
 use deaths_door::player::PlayerOut;
 use deaths_door::routes::game::{GameStateBase, GameStateResponse};
 use deaths_door::status_effect::PlayerId;
-use gpui::{ActivityGuard, Bounds, Context, Pixels, ScrollHandle, Task};
+use gpui::{ActivityGuard, Bounds, Context, Pixels, ScrollHandle, Task, px};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::compose::Compose;
-use super::marks::Pointing;
+use super::motion::{KINDLE, Motion};
 use super::plan::{Plan, Table};
 use super::rewind::{Before, How, Rewind};
 use super::setup::Setup;
@@ -210,11 +210,11 @@ pub struct Game {
     kept: Option<Night>,
     /// What the main button does, and since when.
     meaning: (String, Option<Instant>),
-    /// Where the hand came from, is going, and since when.
-    pub hand: Option<(Pointing, Pointing, Instant)>,
     pub row: ScrollHandle,
     /// The step the row at the top was last moved to.
     pub row_at: Option<usize>,
+    /// Where it is scrolling to.
+    pub row_to: Option<f32>,
     /// Ends with the game.
     _follow: Task<()>,
     _watch_network: Task<()>,
@@ -301,9 +301,9 @@ impl Game {
             aside: 0,
             kept: None,
             meaning: (String::new(), None),
-            hand: None,
             row: ScrollHandle::new(),
             row_at: None,
+            row_to: None,
             _follow: follow,
             _watch_network: watch_network,
             _awake: awake,
@@ -658,6 +658,25 @@ impl Game {
         if self.meaning.0 != meaning {
             self.meaning = (meaning, Some(now));
         }
+    }
+
+    /// How far to scroll the row at the top, to see the step at `at` with one on
+    /// either side.
+    pub fn row_for(&self, at: usize, steps: usize) -> Option<f32> {
+        let view = self.row.bounds();
+        let first = self.row.bounds_for_item(at.saturating_sub(1))?;
+        let last = self.row.bounds_for_item((at + 1).min(steps - 1))?;
+        let here = self.row.offset().x;
+        let over = (last.right() - view.right()).max(px(0.));
+        let under = (view.left() - first.left()).max(px(0.));
+        let most = self.row.max_offset().x;
+        Some(f32::from((here - over + under).clamp(-most, px(0.))))
+    }
+
+    /// How close the main button is to taking presses.
+    pub fn settling(&self, motion: &Motion) -> f32 {
+        let since = self.meaning.1;
+        since.map_or(1., |since| motion.past(since, KINDLE))
     }
 
     fn settled(&self, now: Instant) -> bool {

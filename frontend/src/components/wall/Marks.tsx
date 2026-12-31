@@ -30,7 +30,7 @@ export function Strike() {
 /** The circle round whoever is up for execution. */
 export function Ring() {
   return (
-    <svg viewBox="0 0 160 60" preserveAspectRatio="none" className="circled" aria-hidden>
+    <svg viewBox="-4 -4 168 68" preserveAspectRatio="none" className="circled" aria-hidden>
       <path
         vectorEffect="non-scaling-stroke"
         d="M128 9C96 1 38 2 15 16C-6 31 14 50 58 55C104 60 152 50 156 31C159 14 120 4 70 5M30 8C8 16 0 34 20 45C46 59 112 58 142 44"

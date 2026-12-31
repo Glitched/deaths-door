@@ -8,11 +8,12 @@ use deaths_door::scripts::get_script_by_name;
 use gpui::{Bounds, Context, Div, Pixels, Window, div, img, prelude::*, rgb};
 
 use super::icons::{Scale, Tone};
+use super::motion::{ARRIVE, LIGHT};
 use super::theme::{
     self, BRIGHT, BUTTON, GOLD, GROUND, HEIGHT, MUTED, SELECTED, TEXT, WHITE, WIDTH, balanced, fit,
     fit_label, in_rows, label, line, prose, title, u,
 };
-use super::{Act, App, marks, turn};
+use super::{Act, App, turn};
 
 /// The sizes of a character to choose, in design units.
 #[derive(Clone, Copy)]
@@ -281,11 +282,14 @@ impl App {
             .p(u(8.))
             .bg(rgb(GROUND));
         // Over it, so that the finger doesn't cover it, if there is room.
+        let part = self.motion.enter("rule", &character.name, ARRIVE);
+        let near = 14. * (1. - part);
         let card = if top >= 290. {
-            card.bottom(u(HEIGHT - top + 2.))
+            card.bottom(u(HEIGHT - top + 2. - near))
         } else {
-            card.top(u(bottom + 2.))
+            card.top(u(bottom + 2. - near))
         };
+        let card = card.opacity((part * 1.25).min(1.));
         let card = card.child(
             div()
                 .bg(rgb(BUTTON))
@@ -347,15 +351,15 @@ impl App {
             (_, true) => theme::EVIL,
             _ => 0xc9aeab,
         };
+        let key = format!("{act:?}");
+        let light = self.motion.fade("bag", &key, on, LIGHT);
         let name = turn::polish(&character.name);
         let size = fit_label(&name, cell.text, cell.width - 8., window);
         let icon = cell.icon;
         let picture = image.map(|image| {
             let image = img(image).absolute();
             let image = image.left(u(-icon / 4.)).top(u(-icon / 4.));
-            image
-                .size(u(icon * 1.5))
-                .opacity(if on { 1. } else { 0.75 })
+            image.size(u(icon * 1.5)).opacity(0.75 + 0.25 * light)
         });
         div()
             .relative()
@@ -372,8 +376,7 @@ impl App {
                     .mt(u(6.))
                     .line_height(u(24.))
                     .when(evil, |name| name.italic())
-                    .children(on.then(|| {
-                        let under = marks::underline(GOLD).absolute();
+                    .children(self.underline(&key, on, GOLD).map(|under| {
                         let under = under.left(u(-4.)).right(u(-4.));
                         under.bottom(u(-6.)).h(u(9.))
                     })),

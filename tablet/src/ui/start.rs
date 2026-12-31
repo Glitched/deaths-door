@@ -1,7 +1,9 @@
 //! Where the game runs: on this tablet or on another computer.
 
+use deaths_door::game_state::Phase;
 use gpui::{Div, IntoElement, StatefulInteractiveElement, Window, div, prelude::*, px, rgb};
 
+use super::motion::ARRIVE;
 use super::theme::{
     self, BRIGHT, GOLD, MUTED, OUTLINE, STAGE, TEXT, WARNING, WHITE, label, line, prose, title, u,
 };
@@ -34,7 +36,7 @@ impl App {
         };
         let ready = here || !self.address.trim().is_empty();
         let error = self.error.clone().map(|e| prose(e + ".", 26., WARNING));
-        with_title(
+        self.with_title(
             div()
                 .pt(u(20.))
                 .pl(u(26.))
@@ -144,37 +146,67 @@ impl App {
     }
 }
 
-/// The game's name across the top, over the two parts.
-pub(super) fn with_title(left: Div, right: Div, buttons: Div) -> Div {
-    let name = title("Death’s Door", 120.).line_height(u(140.));
-    let top = div().h(u(248.)).pt(u(72.)).flex().justify_center();
-    frame(top.child(name), left, right, buttons)
-}
+impl App {
+    /// The game's name across the top, over the two parts.
+    pub(super) fn with_title(&self, left: Div, right: Div, buttons: Div) -> Div {
+        let name = title("Death’s Door", 120.).line_height(u(140.));
+        let top = div().h(u(248.)).pt(u(72.)).flex().justify_center();
+        self.frame(top.child(name), left, right, buttons)
+    }
 
-/// The parts most screens share: a row at the top, the wide left, the narrow
-/// right, and the buttons under it.
-pub(super) fn frame(top: Div, left: Div, right: Div, buttons: Div) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(top.flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(left.w(u(STAGE)).h_full().flex_none().relative())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        // It fits, but a long enough name or rule may not.
-                        .child(right.id("side").flex_1().min_h_0().overflow_y_scroll())
-                        .child(buttons.flex_none()),
-                ),
-        )
+    /// How far along a game this screen is: a night is before its day.
+    fn along(&self) -> f32 {
+        let Some(game) = self.game().filter(|_| !self.leaving) else {
+            return 0.;
+        };
+        if let Some(setup) = game.setup() {
+            return setup.plan.step as usize as f32;
+        }
+        let Some(state) = &game.state else {
+            return 0.;
+        };
+        let day = state.base.day_number as usize;
+        let along = match state.base.phase {
+            Phase::Day => day * 200 + game.today.page(state) as usize,
+            Phase::Night => day * 200 + 100 + game.row_at.unwrap_or(0),
+        };
+        along as f32
+    }
+
+    /// The parts most screens share: a row at the top, the wide left, the narrow
+    /// right, and the buttons under it. What is new on the right comes from the
+    /// side it is on in the row at the top.
+    pub(super) fn frame(&self, top: Div, left: Div, right: Div, buttons: Div) -> Div {
+        let turn = self.motion.turn("side", "", self.along(), ARRIVE);
+        // After a sheet it is pushed back by the circle.
+        let aside = self.motion.at("aside").unwrap_or(0.);
+        let top = top.opacity(1. - aside);
+        let right = right
+            .relative()
+            .left(u(26. * turn - 70. * aside))
+            .opacity(((1. - turn.abs()) * 1.25).min(1.) * (1. - aside));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(top.flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(left.w(u(STAGE)).h_full().flex_none().relative())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            // It fits, but a long enough name or rule may not.
+                            .child(right.id("side").flex_1().min_h_0().overflow_y_scroll())
+                            .child(buttons.flex_none()),
+                    ),
+            )
+    }
 }

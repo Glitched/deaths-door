@@ -40,24 +40,20 @@
         #description {
             font-size: 18px;
             margin: 20px;
-            opacity: 0;
         }
-        .fade-in {
-            animation: fadeIn 0.5s forwards;
-        }
-        .fade-out {
-            animation: fadeOut 0.3s forwards;
-        }
+        /* The picture, then who they are, then what that means. */
+        .revealed #role-image { animation: arrive 0.6s cubic-bezier(0.12, 0.78, 0.2, 1) backwards; }
+        .revealed #role { animation: arrive 0.6s 0.15s cubic-bezier(0.12, 0.78, 0.2, 1) backwards; }
+        .revealed #description { animation: arrive 0.6s 0.4s cubic-bezier(0.12, 0.78, 0.2, 1) backwards; }
         .color-shift {
-            animation: colorShift 1s infinite alternate;
+            /* Between the two sides, slowing at each. */
+            animation: colorShift 1s cubic-bezier(0.37, 0, 0.63, 1) infinite alternate;
         }
-        @keyframes fadeIn {
-            from { opacity: 0; }
-            to { opacity: 1; }
+        @keyframes arrive {
+            from { opacity: 0; transform: translateY(10px); }
         }
-        @keyframes fadeOut {
-            from { opacity: 1; }
-            to { opacity: 0; }
+        @media (prefers-reduced-motion: reduce) {
+            @keyframes arrive { from { opacity: 0; } }
         }
         @keyframes colorShift {
             0% { color: #FF6262; }  /* Evil red */
@@ -208,9 +204,7 @@
                 roleImage.style.display = 'block';
             }
 
-            roleText.classList.add('fade-in');
-            descriptionText.classList.add('fade-in');
-            if (selectedRole.icon_path) roleImage.classList.add('fade-in');
+            document.getElementById('game-container').classList.add('revealed');
         }
 
     </script>

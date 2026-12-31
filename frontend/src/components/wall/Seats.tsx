@@ -60,7 +60,10 @@ function Seat({
   } as CSSProperties;
   return (
     <div className={classes.join(" ")} style={sizes}>
-      <div className="raised">{up && <Hand className="hand" />}</div>
+      {/* Always there, so that it can be lowered as well as raised. */}
+      <div className="raised">
+        <Hand className={up ? "hand up" : "hand"} />
+      </div>
       <div className="name">
         {name}
         {!alive && <Strike />}

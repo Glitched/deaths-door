@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { GameState, PlayerOut } from "@/api/types";
 import { EffectOverlay } from "@/components/effects/EffectOverlay";
-import { Day, Vote } from "@/components/wall/Day";
+import { Day } from "@/components/wall/Day";
 import { Ending, News, Over, Title } from "@/components/wall/Moments";
 import { newlyDead, sceneOf } from "@/components/wall/town";
 import { useGameState } from "@/hooks/useGameState";
@@ -39,11 +39,12 @@ export function OverlayPage() {
 
   const scene = state ? sceneOf(state) : "title";
   const news = scene === "day" && recent.dead.length > 0;
+  const day = scene === "vote" || (scene === "day" && !news);
   return (
     <div className="wall">
       {scene !== "dark" && <EffectOverlay effect={state?.active_effect ?? null} />}
       {scene !== "dark" && (
-        <div className="stage" key={news ? "news" : scene}>
+        <div className="stage" key={day ? "day" : news ? "news" : scene}>
           {scene === "title" && <Title state={state} />}
           {news && (
             <News
@@ -52,8 +53,7 @@ export function OverlayPage() {
               onEnd={() => setRecent((now) => ({ ...now, dead: [] }))}
             />
           )}
-          {state && scene === "day" && !news && <Day state={state} timeUp={recent.timeUp} />}
-          {state && scene === "vote" && <Vote state={state} />}
+          {state && day && <Day state={state} timeUp={recent.timeUp} />}
           {state && scene === "over" && <Over state={state} />}
           {state && scene === "ending" && <Ending state={state} />}
         </div>

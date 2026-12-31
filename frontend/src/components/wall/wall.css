@@ -1,3 +1,10 @@
+/* How far round the ring the pen is. Only a registered angle can be animated. */
+@property --drawn {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 360deg;
+}
+
 /* The page on the wall. Drawn for 1920 x 1080 and scaled to fit, in --u. Black
    is no light at all from a projector, so nothing has a ground of its own. */
 .wall {
@@ -8,6 +15,15 @@
   --dead: #a8736f;
   --red: #ff3226;
   --gold: #f2b632;
+  /* The same curves as on the tablet (its motion.rs), given longer: this is
+     large, and seen from across a room. Night still comes at once. */
+  --arrive: cubic-bezier(0.12, 0.78, 0.2, 1);
+  --light: cubic-bezier(0.3, 0.4, 0.6, 1);
+  --dawn: cubic-bezier(0.22, 0.3, 0.4, 1);
+  --pen: cubic-bezier(0.4, 0.25, 0.3, 1);
+  --slash: cubic-bezier(0.5, 0.1, 0.8, 0.75);
+  --leave: cubic-bezier(0.4, 0, 0.9, 0.7);
+  --raise: cubic-bezier(0.2, 1.5, 0.45, 1);
   position: fixed;
   inset: 0;
   overflow: hidden;
@@ -24,11 +40,19 @@
   width: calc(1920 * var(--u));
   height: calc(1080 * var(--u));
   translate: -50% -50%;
-  animation: wall-in 0.7s ease-out;
+  animation: lit 0.6s var(--dawn);
 }
-@keyframes wall-in {
+@keyframes lit {
   from { opacity: 0; }
 }
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(calc(14 * var(--u))); }
+}
+/* What comes up while the rest of the wall stays as it is. */
+.wall header,
+.wall footer > span { animation: lit 0.32s var(--light); }
+.wall .aside > *,
+.wall .middle > .headline { animation: arrive 0.45s var(--arrive); }
 .wall .lost {
   position: absolute;
   right: calc(40 * var(--u));
@@ -58,12 +82,20 @@
   font-size: calc(240 * var(--u));
   line-height: 0.9;
 }
+.wall .clock {
+  animation: arrive 0.45s var(--arrive);
+  transition: color 0.3s var(--light);
+}
 .wall .clock.paused { color: var(--dead); }
 .wall .clock.hurry,
 .wall .count.reached { color: var(--red); }
-.wall .count { animation: counted 0.25s ease-out; }
+.wall .count { animation: counted 0.3s var(--raise); }
+.wall .count.reached { animation: enough 0.5s var(--arrive); }
 @keyframes counted {
-  from { transform: scale(0.82); }
+  from { transform: scale(0.88); }
+}
+@keyframes enough {
+  from { transform: scale(1.3); }
 }
 .wall .headline {
   color: var(--bright);
@@ -81,6 +113,7 @@
   color: #fff;
   font-size: calc(120 * var(--u));
   line-height: 1.05;
+  animation: lit 0.32s var(--light);
 }
 .wall .status {
   color: #fff;
@@ -104,10 +137,14 @@
   height: 100%;
   margin: auto;
   color: var(--gold);
-  animation: hand-up 0.25s ease-out;
+  opacity: 0;
+  transform: translateY(35%);
+  transition: opacity 0.12s var(--leave), transform 0.12s var(--leave);
 }
-@keyframes hand-up {
-  from { opacity: 0; transform: translateY(30%); }
+.wall .hand.up {
+  opacity: 1;
+  transform: none;
+  transition: opacity 0.1s var(--light), transform 0.34s var(--raise);
 }
 .wall .seat .name {
   position: relative;
@@ -116,7 +153,7 @@
   color: var(--bright);
   font-size: calc(var(--size) * var(--u));
   line-height: calc(80 * var(--u));
-  transition: color 0.4s;
+  transition: color 0.2s var(--light);
 }
 .wall .note {
   color: var(--muted);
@@ -138,11 +175,16 @@
   fill: #e0231b;
 }
 .wall .circled {
-  left: calc(-26 * var(--u));
-  top: 0;
-  width: calc(100% + 52 * var(--u));
-  height: 100%;
-  overflow: visible;
+  left: calc(-32 * var(--u));
+  top: calc(-5 * var(--u));
+  width: calc(100% + 64 * var(--u));
+  height: calc(100% + 10 * var(--u));
+  /* The pen goes from the top right over the top and round to the left. */
+  mask: conic-gradient(from 40deg, transparent calc(360deg - var(--drawn)), #000 0);
+  animation: drawn 0.55s 0.15s var(--pen) backwards;
+}
+@keyframes drawn {
+  from { --drawn: 0deg; }
 }
 .wall .circled path {
   fill: none;
@@ -177,32 +219,37 @@
   line-height: 1.2;
 }
 .wall .fallen > div { position: relative; width: max-content; margin: auto; }
-.wall .news { animation: news 9s both; }
-@keyframes news {
-  from, to { opacity: 0; }
-  8%, 92% { opacity: 1; }
-}
-.wall .news .strike { animation: struck 0.5s 1.2s ease-out both; }
+/* The name, then the blade, then what became of them. */
+.wall .fallen .strike { animation: struck 0.24s 0.9s var(--slash) backwards; }
+.wall .fallen ~ p { animation: arrive 0.6s 1.25s var(--arrive) backwards; }
 @keyframes struck {
   from { clip-path: inset(0 100% 0 0); }
   to { clip-path: inset(0); }
 }
+.wall .news { animation: leave 0.4s 8.6s var(--leave) forwards; }
+@keyframes leave {
+  to { opacity: 0; }
+}
+/* The ending makes room for the players as they are revealed. */
+.wall .ending,
+.wall .ending h1,
+.wall .ending p { transition: font-size 0.6s var(--arrive), gap 0.6s var(--arrive); }
+.wall .ending > p { animation: lit 0.6s 0.7s var(--light) backwards; }
 .wall .with-players { gap: calc(14 * var(--u)); }
 .wall .with-players h1 { font-size: calc(130 * var(--u)); }
 .wall .with-players p { font-size: calc(38 * var(--u)); }
 .wall .ending ul {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  row-gap: calc(18 * var(--u));
+  position: relative;
   margin-top: calc(18 * var(--u));
 }
 .wall .ending li {
+  position: absolute;
   width: calc(230 * var(--u));
   display: flex;
   flex-direction: column;
   align-items: center;
-  animation: wall-in 0.7s ease-out;
+  animation: arrive 0.6s var(--arrive) backwards;
+  transition: translate 0.6s var(--arrive);
 }
 .wall .ending img { height: calc(130 * var(--u)); }
 .wall .ending .name {
@@ -217,3 +264,10 @@
   line-height: 1.2;
 }
 .wall .ending .evil .role { color: #ff5a4a; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wall * {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}

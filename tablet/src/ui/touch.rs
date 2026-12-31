@@ -13,6 +13,7 @@ use gpui::{
     Pixels, Point, Styled, Task, TouchDragEvent, TouchPhase, WeakEntity, canvas,
 };
 
+use super::motion::COOL;
 use super::setup::Do;
 use super::{Act, App};
 
@@ -139,6 +140,10 @@ impl App {
         let Some(press) = self.press.take() else {
             return;
         };
+        if press.inside {
+            let now = cx.background_executor().now();
+            self.cooling = Some((press.act.clone(), now));
+        }
         if press.dragging {
             self.let_go(cx);
         } else if press.inside && !press.done && press.act.taps() {
@@ -164,6 +169,15 @@ impl App {
         self.press
             .as_ref()
             .is_some_and(|press| press.inside && !press.done && press.act == *act)
+    }
+
+    /// How lit `act` is by a finger: at once under it, and then it cools.
+    pub(super) fn warmth(&self, act: &Act) -> f32 {
+        if self.pressed(act) {
+            return 1.;
+        }
+        let cooling = self.cooling.as_ref().filter(|(cooling, _)| cooling == act);
+        cooling.map_or(0., |(_, since)| 1. - self.motion.past(*since, COOL))
     }
 
     /// How far a hold on `act` has got.
