@@ -5,7 +5,7 @@ use gpui::{Context, Div, FontWeight, IntoElement, Window, div, img, prelude::*, 
 
 use super::circle::Layout;
 use super::icons::{Scale, Tone};
-use super::theme::{BRIGHT, HEIGHT, MAIN, MAIN_PRESSED, WHITE, WIDTH, fit, line, title, u};
+use super::theme::{BRIGHT, HEIGHT, MAIN, MAIN_PRESSED, WHITE, WIDTH, fit, label, line, title, u};
 use super::turn::{self, Face, Part};
 use super::{Act, App, marks};
 
@@ -127,7 +127,11 @@ impl App {
                     .bottom(u(34.))
                     .flex()
                     .justify_center()
-                    .child(line("Storyteller: hold the middle to close", 19., 0xa88c89)),
+                    .child(label(
+                        "Storyteller: hold the middle to close",
+                        19.,
+                        0xa88c89,
+                    )),
             )
             .child(
                 div()
@@ -195,7 +199,7 @@ impl App {
                     .bg(rgb(fill))
                     .child(
                         line(text.clone(), fit(&text, 38., 410., window), WHITE)
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .font_weight(FontWeight::MEDIUM),
                     ),
             )
     }

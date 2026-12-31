@@ -9,6 +9,8 @@ use gpui::{
     Window, div, prelude::*, px, rems, rgb,
 };
 
+use super::tracking::widen;
+
 /// The size the screens are drawn for. Other windows show the same, scaled.
 pub const WIDTH: f32 = 1356.;
 pub const HEIGHT: f32 = 960.;
@@ -59,7 +61,10 @@ pub fn effect(reminder: &str) -> u32 {
     }
 }
 
+/// Names and sentences.
 const BOOK: &str = "Spectral";
+/// Whatever is small: the thin strokes of the others break up.
+pub const LABEL: &str = "Source Sans 3";
 const TITLE_FACE: &str = "IM FELL Double Pica";
 
 /// A length on the 1356 x 960 screen. It is in rems, and the window sets the
@@ -103,13 +108,21 @@ pub fn on_screen(at: Point<Pixels>, window: &Window) -> [f32; 2] {
 }
 
 pub fn load_fonts(cx: &App) {
-    let fonts: [&'static [u8]; 4] = [
+    let book: [&'static [u8]; 4] = [
+        include_bytes!("../../assets/fonts/Spectral-Regular.ttf"),
+        include_bytes!("../../assets/fonts/Spectral-Italic.ttf"),
         include_bytes!("../../assets/fonts/Spectral-Medium.ttf"),
-        include_bytes!("../../assets/fonts/Spectral-MediumItalic.ttf"),
-        include_bytes!("../../assets/fonts/Spectral-SemiBold.ttf"),
         include_bytes!("../../assets/fonts/IMFellDoublePica-Regular.ttf"),
     ];
-    if let Err(error) = cx.text_system().add_fonts(fonts.map(Cow::Borrowed).into()) {
+    let label: [&'static [u8]; 3] = [
+        include_bytes!("../../assets/fonts/SourceSans3-Regular.ttf"),
+        include_bytes!("../../assets/fonts/SourceSans3-It.ttf"),
+        include_bytes!("../../assets/fonts/SourceSans3-Medium.ttf"),
+    ];
+    // Small light letters on black run together at their usual spacing.
+    let label = label.map(|font| widen(font, 0.025).map_or(Cow::Borrowed(font), Cow::Owned));
+    let fonts = book.map(Cow::Borrowed).into_iter().chain(label).collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
         eprintln!("deaths-door: can't load the fonts: {error}");
     }
 }
@@ -126,7 +139,7 @@ pub fn page() -> Div {
         .bg(rgb(GROUND))
         .text_color(rgb(TEXT))
         .font_family(BOOK)
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .font_features(figures())
         .text_size(u(18.))
         .line_height(u(24.))
@@ -141,6 +154,11 @@ pub fn line(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
         .line_height(u((size * 1.3).round()))
         .text_color(rgb(color))
         .child(text.into())
+}
+
+/// One line of small text: a note, a character under a name, a small button.
+pub fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    line(text, size, color).font_family(LABEL)
 }
 
 /// Text that wraps.
@@ -208,10 +226,13 @@ pub fn title(text: impl Into<SharedString>, size: f32) -> Div {
         .child(text.into())
 }
 
-/// How wide a line of `text` is, in design units.
+/// How wide a `line` of `text` is, in design units.
 pub fn width(text: &str, size: f32, window: &Window) -> f32 {
-    let mut font = gpui::font(BOOK);
-    font.weight = FontWeight::MEDIUM;
+    measure(text, size, BOOK, window)
+}
+
+fn measure(text: &str, size: f32, face: &'static str, window: &Window) -> f32 {
+    let mut font = gpui::font(face);
     font.features = figures();
     let run = TextRun {
         len: text.len(),
@@ -228,9 +249,17 @@ pub fn width(text: &str, size: f32, window: &Window) -> f32 {
     f32::from(line.width())
 }
 
-/// The largest size, up to `max`, at which `text` is no wider than `room`.
+/// The largest size, up to `max`, at which a `line` is no wider than `room`.
 pub fn fit(text: &str, max: f32, room: f32, window: &Window) -> f32 {
-    let width = width(text, max, window);
+    shrink(max, room, width(text, max, window))
+}
+
+/// The same for a `label`.
+pub fn fit_label(text: &str, max: f32, room: f32, window: &Window) -> f32 {
+    shrink(max, room, measure(text, max, LABEL, window))
+}
+
+fn shrink(max: f32, room: f32, width: f32) -> f32 {
     // A little under, as sizes are rounded to the pixel when drawn.
     let part = room * 0.985 / width.max(1.);
     if part >= 1. {

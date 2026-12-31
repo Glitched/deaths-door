@@ -9,7 +9,8 @@ use super::super::circle::{self, Layout, Seat};
 use super::super::icons::{Scale, Tone};
 use super::super::start::frame;
 use super::super::theme::{
-    BRIGHT, GOLD, MUTED, SIDE, TEXT, WHITE, WIDTH, balanced, blood, fit, headline, line, title, u,
+    BRIGHT, GOLD, MUTED, SIDE, TEXT, WHITE, WIDTH, balanced, blood, fit, headline, label, line,
+    title, u,
 };
 use super::super::turn::{self, polish};
 use super::super::{Act, App, marks};
@@ -78,7 +79,7 @@ impl App {
             // All of them, smaller when there are many.
             let size = if waiting.len() > 8 { 24. } else { 32. };
             div()
-                .child(line("Still to look", 18., MUTED))
+                .child(label("Still to look", 18., MUTED))
                 .child(balanced(waiting.join(", "), size, WHITE, SIDE, window))
         });
         let by_phone = phones.then(|| self.render_phones(state, &waiting, window));
@@ -114,7 +115,7 @@ impl App {
                             .mr(u(32.))
                             .mb(u(20.))
                             .child(line("Begin the first night", 23., WHITE))
-                            .child(line(unseen, 18., TEXT)),
+                            .child(label(unseen, 18., TEXT)),
                     )
                     .child(div().flex().child(self.main_button(
                         Act::Main,
@@ -297,7 +298,7 @@ impl App {
                     .line_height(u(48.)),
             )
             .child(line(address, size, TEXT).line_height(u(56.)))
-            .child(line("Tap anywhere to close", 19., MUTED).mt(u(14.)))
+            .child(label("Tap anywhere to close", 19., MUTED).mt(u(14.)))
             .child(self.targets.over(Act::Setup(Do::Code(false))))
     }
 
@@ -323,7 +324,7 @@ impl App {
                     .child(
                         div()
                             .child(line("Players scan this", 24., WHITE))
-                            .child(line("Tap it to make it larger", 18., MUTED))
+                            .child(label("Tap it to make it larger", 18., MUTED))
                             .child(line(address, size, TEXT).mt(u(10.))),
                     )
             }
@@ -356,7 +357,7 @@ impl App {
             .gap(u(20.))
             .child(page)
             .child(show)
-            .child(line(
+            .child(label(
                 "Marked once they look. Tap a name to change it.",
                 18.,
                 MUTED,
@@ -439,7 +440,7 @@ impl App {
             .items_center()
             .child(div().relative().size(u(ICON)).flex_none().children(icon))
             .child(line(head.clone(), fit(&head, 28., ROLE, window), TEXT).mt(u(14.)))
-            .child(line(side, 20., TEXT).mt(u(2.)))
+            .child(label(side, 20., TEXT).mt(u(2.)))
             .child(
                 balanced(rule, 20., TEXT, ROLE, window)
                     .mt(u(12.))

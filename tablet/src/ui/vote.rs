@@ -9,7 +9,7 @@ use gpui::{Context, Div, Window, div, prelude::*};
 use super::circle::{self, Layout, Seat};
 use super::start::frame;
 use super::theme::{
-    BRIGHT, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, blood, fit, line, prose, u,
+    BRIGHT, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, blood, fit, label, line, prose, u,
 };
 use super::today::{self, Count, Page, Today, View};
 use super::{Act, App};
@@ -204,16 +204,18 @@ impl App {
                 self.button(Act::Judge(ruling))
                     .h(u(60.))
                     .px(u(18.))
-                    .child(line(text, 20., TEXT))
+                    .child(label(text, 20., TEXT))
             };
-            div().child(line("Or the Judge decides", 20., MUTED)).child(
-                div()
-                    .mt(u(8.))
-                    .flex()
-                    .gap(u(10.))
-                    .child(rule(JudgeRuling::Pass, "It passes"))
-                    .child(rule(JudgeRuling::Fail, "It fails")),
-            )
+            div()
+                .child(label("Or the Judge decides", 20., MUTED))
+                .child(
+                    div()
+                        .mt(u(8.))
+                        .flex()
+                        .gap(u(10.))
+                        .child(rule(JudgeRuling::Pass, "It passes"))
+                        .child(rule(JudgeRuling::Fail, "It fails")),
+                )
         });
         let right = side("Tap everyone with a hand up".into(), count.status, window)
             .children(warning)
@@ -384,7 +386,7 @@ impl App {
                             .items_center()
                             .child(blood(title, size)),
                     )
-                    .child(line(sub, 20., MUTED))
+                    .child(label(sub, 20., MUTED))
                     .children(middle),
             )
             .child(circle::seats(
@@ -485,13 +487,13 @@ fn earlier(game: &GameStateBase, but: Option<&str>) -> Option<Div> {
                 24.,
                 TEXT,
             )))
-            .child(line(today::votes(nomination.votes), 20., TEXT).w(u(82.)))
-            .child(line(today::standing_note(game, nomination), 18., MUTED))
+            .child(label(today::votes(nomination.votes), 20., TEXT).w(u(82.)))
+            .child(label(today::standing_note(game, nomination), 18., MUTED))
     });
     (!others.is_empty()).then(|| {
         div()
             .flex_none()
-            .child(line("Earlier today", 18., MUTED).mb(u(6.)))
+            .child(label("Earlier today", 18., MUTED).mb(u(6.)))
             .children(rows)
     })
 }

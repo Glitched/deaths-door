@@ -10,7 +10,7 @@ use gpui::{Bounds, Context, Div, Pixels, Window, div, img, prelude::*, rgb};
 use super::icons::{Scale, Tone};
 use super::theme::{
     self, BRIGHT, BUTTON, GOLD, GROUND, HEIGHT, MUTED, SELECTED, TEXT, WHITE, WIDTH, balanced, fit,
-    in_rows, line, prose, title, u,
+    fit_label, in_rows, label, line, prose, title, u,
 };
 use super::{Act, App, marks, turn};
 
@@ -305,7 +305,7 @@ impl App {
                         .min_w_0()
                         .child(line(turn::polish(&character.name), 28., WHITE))
                         .child(
-                            line(
+                            label(
                                 kind(&character.category),
                                 18.,
                                 if evil { theme::EVIL } else { MUTED },
@@ -314,7 +314,7 @@ impl App {
                         )
                         .child(prose(rule, 22., BRIGHT).mt(u(10.)))
                         .children(
-                            later.then(|| line("* Not on the first night", 18., MUTED).mt(u(8.))),
+                            later.then(|| label("* Not on the first night", 18., MUTED).mt(u(8.))),
                         ),
                 ),
         );
@@ -348,7 +348,7 @@ impl App {
             _ => 0xc9aeab,
         };
         let name = turn::polish(&character.name);
-        let size = fit(&name, cell.text, cell.width - 8., window);
+        let size = fit_label(&name, cell.text, cell.width - 8., window);
         let icon = cell.icon;
         let picture = image.map(|image| {
             let image = img(image).absolute();
@@ -367,7 +367,7 @@ impl App {
             .when(pressed, |cell| cell.bg(rgb(SELECTED)))
             .child(div().relative().size(u(icon)).children(picture))
             .child(
-                line(name, size, color)
+                label(name, size, color)
                     .relative()
                     .mt(u(6.))
                     .line_height(u(24.))

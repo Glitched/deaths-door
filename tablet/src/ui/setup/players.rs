@@ -7,7 +7,8 @@ use super::super::circle::Layout;
 use super::super::plan::{FEWEST, MOST, split, type_name};
 use super::super::start::frame;
 use super::super::theme::{
-    EVIL, GOLD, MUTED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, in_rows, line, title, u,
+    EVIL, GOLD, MUTED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, fit_label, in_rows, label, line,
+    title, u,
 };
 use super::super::{Act, App, marks};
 use super::Do;
@@ -29,7 +30,7 @@ impl App {
         let buttons = if players < FEWEST {
             let note = format!("Add {} more. A game needs at least 5.", FEWEST - players);
             self.idle_button("Choose characters")
-                .child(line(note, 18., 0xc9aeab))
+                .child(label(note, 18., 0xc9aeab))
         } else {
             let mut note = format!("{players} players");
             if empty > 0 {
@@ -127,7 +128,7 @@ impl App {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .child(line(number.to_string(), 20., MUTED).line_height(u(28.)))
+                        .child(label(number.to_string(), 20., MUTED).line_height(u(28.)))
                         .child(name),
                 );
             taken.push((lifted, seat));
@@ -146,7 +147,7 @@ impl App {
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(line((seat + 1).to_string(), 20., color).line_height(u(28.)))
+                .child(label((seat + 1).to_string(), 20., color).line_height(u(28.)))
                 .child(marks::underline(color).mt(u(26.)).w(u(84.)).h(u(8.)))
         });
 
@@ -165,7 +166,7 @@ impl App {
                 .mt(u(14.))
                 .h(u(50.))
                 .px(u(18.))
-                .child(line(text, 19., TEXT))
+                .child(label(text, 19., TEXT))
         });
         let middle = div()
             .absolute()
@@ -231,7 +232,9 @@ impl App {
         let status = div()
             .mt(u(10.))
             .h(u(66.))
-            .child(line(say.clone(), fit(&say, 18., SIDE, window), color).line_height(u(25.)))
+            .child(
+                label(say.clone(), fit_label(&say, 18., SIDE, window), color).line_height(u(25.)),
+            )
             .child(line(last.clone(), fit(&last, 32., SIDE, window), WHITE).line_height(u(40.)));
 
         let panel = match changing {
@@ -253,13 +256,13 @@ impl App {
                                 evil.then(|| marks::horns(EVIL).w(u(17.)).h(u(12.)).flex_none()),
                             )
                             .child(
-                                line(type_name(kind, count), 20., color)
+                                label(type_name(kind, count), 20., color)
                                     .when(evil, |name| name.italic()),
                             ),
                     )
             });
             div()
-                .child(line(format!("Characters for {count} players"), 18., MUTED))
+                .child(label(format!("Characters for {count} players"), 18., MUTED))
                 .child(div().mt(u(4.)).flex().justify_between().children(counts))
         });
         let last = setup.regulars.last.len();
@@ -291,7 +294,7 @@ impl App {
             (name.clone(), act, seated)
         });
         div()
-            .child(line("Regulars", 18., MUTED))
+            .child(label("Regulars", 18., MUTED))
             .child(self.render_grid(names.collect(), window).mt(u(5.)))
     }
 
@@ -332,7 +335,7 @@ impl App {
             self.button(Act::Setup(Do::Along(by)))
                 .flex_col()
                 .child(line(text, 23., WHITE))
-                .child(line(format!("To seat {to}"), 18., TEXT))
+                .child(label(format!("To seat {to}"), 18., TEXT))
         };
         let plain =
             |act: Do, text: &'static str| self.button(Act::Setup(act)).child(line(text, 23., TEXT));

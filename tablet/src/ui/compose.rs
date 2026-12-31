@@ -11,7 +11,8 @@ use gpui::{Context, Div, Window, div, prelude::*, rgb};
 use super::characters::Cell;
 use super::start::frame;
 use super::theme::{
-    BRIGHT, GOLD, MUTED, SIDE, TEXT, WIDTH, fit, headline, in_rows, line, prose, title, u,
+    BRIGHT, GOLD, MUTED, SIDE, TEXT, WIDTH, fit, fit_label, headline, in_rows, label, line, prose,
+    title, u,
 };
 use super::turn::{self, Edit, Face, list, pictures, polish, text};
 use super::{Act, App, marks};
@@ -232,7 +233,7 @@ impl App {
         let kinds = Kind::ALL.map(|kind| {
             let on = compose.kind == kind;
             let color = if on { GOLD } else { TEXT };
-            let size = fit(kind.name(), 19., 184., window);
+            let size = fit_label(kind.name(), 19., 184., window);
             self.option(
                 Act::Compose(Compose {
                     kind,
@@ -242,7 +243,7 @@ impl App {
             )
             .w(u(197.))
             .h(u(60.))
-            .child(line(kind.name(), size, color))
+            .child(label(kind.name(), size, color))
         });
         let right = div()
             .flex_1()
@@ -256,7 +257,7 @@ impl App {
             .child(line(role, 24., MUTED))
             .child(prose("This is what they will see.", 26., BRIGHT).mt(u(20.)))
             .child(div().flex_1())
-            .child(line("Card", 18., MUTED).mb(u(10.)))
+            .child(label("Card", 18., MUTED).mb(u(10.)))
             .child(
                 div()
                     .flex()
@@ -282,7 +283,7 @@ impl App {
         let top = div().h(u(72.)).pl(u(26.)).flex().items_center();
         let top = top
             .child(title(night, 52.))
-            .child(line("A card of your own", 20., MUTED).ml(u(18.)));
+            .child(label("A card of your own", 20., MUTED).ml(u(18.)));
         frame(top, left, right, buttons)
     }
 

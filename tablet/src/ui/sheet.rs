@@ -17,7 +17,8 @@ use super::compose::Compose;
 use super::night::sets_up;
 use super::play::Shot;
 use super::theme::{
-    self, BRIGHT, EVIL, GOLD, MUTED, TEXT, WARNING, WHITE, fit, headline, in_rows, line, prose, u,
+    self, BRIGHT, EVIL, GOLD, MUTED, TEXT, WARNING, WHITE, fit, fit_label, headline, in_rows,
+    label, line, prose, u,
 };
 use super::today::{Page, known_alive};
 use super::turn::{self, Edit, brief, polish, short};
@@ -132,7 +133,7 @@ impl App {
                 };
                 let size = fit(&text, 30., 420., window);
                 let back = self.button(Act::Leaf(leaf)).w(u(468.)).h(u(124.));
-                let text = line(text, size, WHITE).font_weight(FontWeight::SEMIBOLD);
+                let text = line(text, size, WHITE).font_weight(FontWeight::MEDIUM);
                 div().flex().justify_end().child(back.child(text))
             }
             _ => {
@@ -204,7 +205,7 @@ impl App {
                 "Dead, 1 vote"
             };
             let vote = self.button(Act::DeadVote).h(u(64.)).px(u(22.));
-            vote.child(line(text, 20., WHITE))
+            vote.child(label(text, 20., WHITE))
         });
         let evil = turn::is_evil(player);
         let open = night || self.peeking();
@@ -268,7 +269,7 @@ impl App {
                         .flex_col()
                         .h(u(92.))
                         .child(line(peek, 26., color))
-                        .child(line(note, 18., if shown { GOLD } else { 0xc9aeab })),
+                        .child(label(note, 18., if shown { GOLD } else { 0xc9aeab })),
                 )
         });
         let secret = open.then(|| self.render_reminders(game, player));
@@ -393,7 +394,7 @@ impl App {
                 None => "",
             };
             let about = format!("{} by {from}{until}", brief(&r.name));
-            Some(line(about, 18., theme::effect(&r.name)))
+            Some(label(about, 18., theme::effect(&r.name)))
         });
         let chips = likely(game, player).into_iter().map(|name| {
             let on = player.status_effects.contains(&name);
@@ -403,7 +404,7 @@ impl App {
         });
         let chips: Vec<Div> = chips.collect();
         let more = self.button(Act::Leaf(Leaf::Reminders)).h(u(60.));
-        let more = more.px(u(15.)).child(line("More", 20., TEXT).underline());
+        let more = more.px(u(15.)).child(label("More", 20., TEXT).underline());
         div()
             .flex_none()
             .flex()
@@ -413,7 +414,7 @@ impl App {
                 div()
                     .flex()
                     .gap(u(20.))
-                    .child(line("Reminders", 18., MUTED))
+                    .child(label("Reminders", 18., MUTED))
                     .children(about),
             )
             .child(
@@ -437,13 +438,13 @@ impl App {
                         let text = thing.without(&player.name);
                         div()
                             .flex()
-                            .child(line(night, 20., MUTED).w(u(100.)).line_height(u(33.)))
+                            .child(label(night, 20., MUTED).w(u(100.)).line_height(u(33.)))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .child(prose(text, 24., WHITE).line_height(u(33.)))
-                                    .children(thing.note.map(|note| line(note, 19., WARNING))),
+                                    .children(thing.note.map(|note| label(note, 19., WARNING))),
                             )
                     })
                     .collect()
@@ -461,7 +462,7 @@ impl App {
             .flex()
             .flex_col()
             .gap(u(10.))
-            .child(line("What they chose or learned", 18., MUTED))
+            .child(label("What they chose or learned", 18., MUTED))
             .children(rows)
             .children(nothing.map(|nothing| line(nothing, 24., BRIGHT)))
     }
@@ -472,7 +473,7 @@ impl App {
         let color = theme::effect(reminder);
         self.button(Act::Reminder(reminder.into()))
             .when(on, |b| b.bg(rgba(color << 8 | 0x38)))
-            .child(line(text, size, if on { color } else { TEXT }).line_height(u(size * 1.3)))
+            .child(label(text, size, if on { color } else { TEXT }).line_height(u(size * 1.3)))
     }
 
     /// Characters or reminders to choose from.
@@ -535,8 +536,8 @@ impl App {
                 let act = Act::Become(name.clone());
                 let cell = self.character_cell(&character, act, on, CELL, window, cx);
                 cell.children(under.map(|under| {
-                    let size = fit(&under, 15., CELL.width - 8., window);
-                    line(under, size, WHITE).mt(u(5.)).line_height(u(20.))
+                    let size = fit_label(&under, 15., CELL.width - 8., window);
+                    label(under, size, WHITE).mt(u(5.)).line_height(u(20.))
                 }))
             })
             .collect();
@@ -554,13 +555,13 @@ impl App {
         let all = every_reminder(game).into_iter().map(|(name, from)| {
             let on = player.status_effects.contains(&name);
             let text = short(&name);
-            let size = fit(&text, 20., 206., window);
-            let from_size = fit(&from, 16., 206., window);
+            let size = fit_label(&text, 20., 206., window);
+            let from_size = fit_label(&from, 16., 206., window);
             self.effect(&name, text, size, on)
                 .flex_col()
                 .w(u(221.))
                 .h(u(64.))
-                .child(line(from, from_size, MUTED).line_height(u(21.)))
+                .child(label(from, from_size, MUTED).line_height(u(21.)))
         });
         let rows = in_rows(3, all.collect());
         let rows = rows.into_iter().map(|row| row.gap(u(8.)));

@@ -19,7 +19,7 @@ use super::play::{Over, Place};
 use super::start::frame;
 use super::theme::{
     self, BRIGHT, BUTTON_OFF, GOLD, MUTED, RED, SIDE, SPENT, TEXT, WARNING, WHITE, fit, headline,
-    in_rows, line, prose, title, u,
+    in_rows, label, line, prose, title, u,
 };
 use super::turn::{self, Edit, Turn, picked, polish, short};
 use super::{Act, App};
@@ -197,7 +197,7 @@ impl App {
                 let alive = format!("{} alive", game.living_player_count);
                 let hint = (game.is_first_night && !asleep && draft == turn::Draft::default())
                     .then(|| {
-                        line("Hold a name for their sheet", 18., MUTED)
+                        label("Hold a name for their sheet", 18., MUTED)
                             .absolute()
                             .left(u(26.))
                             .bottom(u(18.))
@@ -368,7 +368,7 @@ impl App {
                         .flex()
                         .flex_col()
                         .child(line(format!("{} did not work", failed.what), 21., WARNING))
-                        .child(line(failed.why.clone(), 17., TEXT)),
+                        .child(label(failed.why.clone(), 17., TEXT)),
                 )
                 .child(self.small_button(Act::TryAgain, "Try again"))
                 .child(self.small_button(Act::CloseError, "Close")),
@@ -448,7 +448,7 @@ impl App {
                 .justify_between()
                 .child(
                     div()
-                        .child(line(
+                        .child(label(
                             short(&mark.reminder),
                             18.,
                             theme::effect(&mark.reminder),
@@ -459,7 +459,7 @@ impl App {
                     self.button(Act::Mark(mark.reminder.clone()))
                         .h(u(52.))
                         .px(u(18.))
-                        .child(line(text, 19., TEXT))
+                        .child(label(text, 19., TEXT))
                 }))
         });
         let marked = !turn.marks.is_empty();
@@ -467,12 +467,12 @@ impl App {
 
         // With the marks on show, who is on the card has been said.
         let chosen = turn.chosen.as_ref().filter(|_| !(marked && turn.must_show));
-        let chosen = chosen.map(|(label, text)| {
+        let chosen = chosen.map(|(heading, text)| {
             let size = fit(text, 32., SIDE, window).max(23.);
             div()
                 .flex()
                 .flex_col()
-                .child(line(label.clone(), 18., MUTED))
+                .child(label(heading.clone(), 18., MUTED))
                 .child(prose(text.clone(), size, WHITE))
                 .children(turn.effect.clone().map(|e| prose(e, 21., TEXT).mt(u(4.))))
         });
@@ -519,7 +519,7 @@ impl App {
                 .flex()
                 .flex_col()
                 .gap(u(10.))
-                .child(line("Who becomes the Imp?", 20., TEXT))
+                .child(label("Who becomes the Imp?", 20., TEXT))
                 .child(div().flex().gap(u(10.)).children(heirs))
         }));
 
@@ -558,7 +558,7 @@ impl App {
             self.button(Act::Edit(edit))
                 .flex_1()
                 .h(u(if turn.faces.is_empty() { 68. } else { 216. }))
-                .child(line(
+                .child(label(
                     match (editing.is_some(), turn.faces.is_empty()) {
                         (true, _) => "Close",
                         (false, true) => "Choose three bluffs",
@@ -617,7 +617,7 @@ impl App {
                                         .h(u(height + 14.))
                                 })),
                         )
-                        .child(line(choice.note, 18., color).mt(u(if tall { 14. } else { 4. })))
+                        .child(label(choice.note, 18., color).mt(u(if tall { 14. } else { 4. })))
                 }))
             }))
     }
@@ -758,7 +758,7 @@ impl App {
                 .gap(u(16.))
                 .bg(rgb(0x1c0607))
                 .child(line("No connection", 24., WARNING))
-                .child(line(
+                .child(label(
                     format!("{}. Trying again.", polish(&reason)),
                     18.,
                     BRIGHT,

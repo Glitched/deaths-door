@@ -22,6 +22,7 @@ mod sundown;
 mod theme;
 pub mod today;
 mod touch;
+mod tracking;
 pub mod turn;
 mod tv;
 mod vote;
@@ -429,10 +430,10 @@ impl App {
             .text_color(rgb(WHITE))
             .child(
                 theme::line(text, size, WHITE)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .line_height(u(38.)),
             )
-            .children((!note.is_empty()).then(|| theme::line(note, 18., WHITE)))
+            .children((!note.is_empty()).then(|| theme::label(note, 18., WHITE)))
     }
 
     /// The main button's place while there is something else to do first.
@@ -445,7 +446,7 @@ impl App {
             .items_center()
             .justify_center()
             .bg(rgb(BUTTON_OFF))
-            .child(text.font_weight(FontWeight::SEMIBOLD).line_height(u(38.)))
+            .child(text.font_weight(FontWeight::MEDIUM).line_height(u(38.)))
     }
 
     /// A button in the row at the top.
@@ -453,7 +454,7 @@ impl App {
         self.button(act)
             .h(u(50.))
             .px(u(18.))
-            .child(theme::line(text, 19., TEXT))
+            .child(theme::label(text, 19., TEXT))
     }
 }
 

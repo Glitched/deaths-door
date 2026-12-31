@@ -9,8 +9,8 @@ use super::super::icons::{Scale, Tone};
 use super::super::plan::{TYPES, needs_bluffs, type_name};
 use super::super::start::frame;
 use super::super::theme::{
-    self, EVIL, FAINT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, fit, in_rows, line,
-    prose, title, u,
+    self, EVIL, FAINT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, fit, fit_label, in_rows,
+    label, line, prose, title, u,
 };
 use super::super::{Act, App, marks};
 use super::Do;
@@ -263,7 +263,7 @@ impl App {
         self.mean(format!("setup bag {dealt} {}", missing.is_none()), cx);
         let buttons = match missing {
             Some(missing) => {
-                let why = line(missing, 18., 0xc9aeab);
+                let why = label(missing, 18., 0xc9aeab);
                 self.idle_button("Seat the players").child(why)
             }
             None => {
@@ -313,7 +313,7 @@ impl App {
             _ => 0.6,
         };
         let name = super::super::turn::polish(&character.name);
-        let size = fit(&name, 17., width - 6., window);
+        let size = fit_label(&name, 17., width - 6., window);
         div()
             .relative()
             .w(u(width))
@@ -331,7 +331,7 @@ impl App {
                     .opacity(shown)
             })))
             .child(
-                line(name, size, color)
+                label(name, size, color)
                     .relative()
                     .mt(u(4.))
                     .line_height(u(28.))
@@ -378,7 +378,7 @@ impl App {
             .child(
                 div()
                     .flex_1()
-                    .child(line(
+                    .child(label(
                         format!("The {} thinks they are", who.name),
                         17.,
                         MUTED,
@@ -389,7 +389,7 @@ impl App {
                             .items_center()
                             .justify_between()
                             .child(line(name, size, WHITE).line_height(u(32.)))
-                            .child(line(change, 18., TEXT)),
+                            .child(label(change, 18., TEXT)),
                     ),
             )
     }
@@ -428,6 +428,6 @@ fn heading(
         .gap(u(10.))
         .children(evil.then(|| marks::horns(EVIL).w(u(17.)).h(u(12.)).flex_none()))
         .child(line(name, 22., WHITE))
-        .child(line(count, 18., if off { WARNING } else { MUTED }))
+        .child(label(count, 18., if off { WARNING } else { MUTED }))
         .child(marks::strokes(have, need).ml(u(4.)).w(u(120.)).h(u(20.)))
 }

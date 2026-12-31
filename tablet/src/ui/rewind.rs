@@ -13,7 +13,8 @@ use super::marks::{self, Pointing};
 use super::play::{Checkpoint, Game};
 use super::story::{self, Change, Story};
 use super::theme::{
-    BRIGHT, GOLD, MUTED, SELECTED, TEXT, WARNING, WHITE, fit, line, prose, title, u,
+    BRIGHT, GOLD, MUTED, SELECTED, TEXT, WARNING, WHITE, fit, fit_label, label, line, prose, title,
+    u,
 };
 use super::{Act, App, turn};
 
@@ -166,7 +167,7 @@ impl App {
                 let color = if covered { TEXT } else { GOLD };
                 let peek = self
                     .option(Act::Peek, !covered)
-                    .child(line(peek, 19., color));
+                    .child(label(peek, 19., color));
                 peek.h(u(50.)).px(u(18.))
             }));
         // What went wrong needs their room.
@@ -189,7 +190,7 @@ impl App {
                 .flex()
                 .items_center()
                 .gap(u(14.))
-                .child(line(playing, fit(playing, 19., 230., window), MUTED))
+                .child(label(playing, fit_label(playing, 19., 230., window), MUTED))
                 .child(self.small_button(act(Do::Switch), other))
         });
         top.children(earlier.then(|| self.small_button(act(Do::Earlier), "Earlier")))
@@ -200,7 +201,7 @@ impl App {
                 self.button(act(Do::Close))
                     .h(u(50.))
                     .px(u(18.))
-                    .child(line(back, 19., TEXT)),
+                    .child(label(back, 19., TEXT)),
             )
     }
 
@@ -319,7 +320,7 @@ impl App {
             .flex()
             .flex_col()
             .child(line(part.name(), 40., WHITE).pl(u(16.)).mb(u(8.)))
-            .children(hidden.then(|| line("Covered by day", 19., MUTED).pl(u(16.)).mt(u(4.))))
+            .children(hidden.then(|| label("Covered by day", 19., MUTED).pl(u(16.)).mt(u(4.))))
             .child(list)
     }
 
@@ -368,16 +369,16 @@ impl App {
                 .h(u(92.))
                 .mr(u(12.))
                 .child(line(text, 21., TEXT))
-                .children((!note.is_empty()).then(|| line(note, 17., MUTED)))
+                .children((!note.is_empty()).then(|| label(note, 17., MUTED)))
         };
         let main = |text: &str, note: String, width: f32| {
             let size = fit(text, 30., width - 40., window);
-            let room = fit(&note, 18., width - 40., window).max(15.);
+            let room = fit_label(&note, 18., width - 40., window).max(15.);
             let button = self.main_button(Act::Main, text.to_string(), String::new(), true, size);
             let note = div()
                 .max_w(u(width - 40.))
                 .overflow_hidden()
-                .child(line(note, room, WHITE).truncate());
+                .child(label(note, room, WHITE).truncate());
             div().w(u(width)).flex().child(button.child(note))
         };
         let buttons = match (change, undone) {

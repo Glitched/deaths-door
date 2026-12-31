@@ -6,7 +6,7 @@ use deaths_door::script_name::ScriptName;
 use gpui::{Context, Div, Window, div, prelude::*};
 
 use super::super::plan::{FEWEST, MOST, split, type_name};
-use super::super::theme::{EVIL, GOLD, MUTED, RED, TEXT, WHITE, line, title, u};
+use super::super::theme::{EVIL, GOLD, MUTED, RED, TEXT, WHITE, label, line, title, u};
 use super::super::{Act, App, marks};
 use super::Do;
 
@@ -46,7 +46,7 @@ impl App {
                 .flex_col()
                 .items_start()
                 .child(name)
-                .child(line(about(script), 18., MUTED).mt(u(12.)))
+                .child(label(about(script), 18., MUTED).mt(u(12.)))
         });
 
         // Not the game this one was just dealt as.
@@ -59,7 +59,7 @@ impl App {
             };
             let players = game.players.len();
             div()
-                .child(line(
+                .child(label(
                     format!("Your last game is on {when}, with {players} players."),
                     20.,
                     MUTED,

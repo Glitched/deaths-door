@@ -3,7 +3,7 @@
 use gpui::{Div, IntoElement, StatefulInteractiveElement, Window, div, prelude::*, px, rgb};
 
 use super::theme::{
-    self, BRIGHT, GOLD, MUTED, OUTLINE, STAGE, TEXT, WARNING, WHITE, line, prose, title, u,
+    self, BRIGHT, GOLD, MUTED, OUTLINE, STAGE, TEXT, WARNING, WHITE, label, line, prose, title, u,
 };
 use super::{Act, App};
 
@@ -127,7 +127,7 @@ impl App {
             .flex()
             .flex_col()
             .gap(u(10.))
-            .child(line("Address of the other server", 20., MUTED))
+            .child(label("Address of the other server", 20., MUTED))
             .child(div().flex().gap(u(10.)).child(field).children(used))
             .child(top.mt(u(14.)))
             .child(bottom.child(erase))

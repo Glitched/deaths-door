@@ -7,9 +7,9 @@ use std::sync::Arc;
 use gpui::{Div, FontWeight, IntoElement, RenderImage, Window, div, img, prelude::*, rgb};
 
 use super::marks::{self, Oval, Pointing};
-use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, line, u};
+use super::theme::{self, GOLD, MUTED, RED, SPENT, WHITE, fit, fit_label, line, u};
 use super::touch::Targets;
-use super::turn::{brief, polish};
+use super::turn::{brief, polish, short};
 use super::{Act, icons::Icons};
 
 /// How seats are laid out in an area, in design units.
@@ -346,7 +346,7 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
         let quiet = seat.quiet_note && color == MUTED;
         div()
             .text_color(rgb(color))
-            .when(!quiet, |note| note.font_weight(FontWeight::SEMIBOLD))
+            .when(!quiet, |note| note.font_weight(FontWeight::MEDIUM))
             .child(text)
     });
     let note = small(layout)
@@ -376,41 +376,41 @@ fn render(layout: &Layout, seat: Seat, window: &Window) -> Div {
 }
 
 /// What goes under a name, each part with its colour, and the size it fits at.
-/// What doesn't fit is counted, in the colour of the first left out.
+/// What doesn't fit is counted, in the colour of the first left out. A reminder
+/// too long even alone is shown without its character.
 fn notes(seat: &Seat, layout: &Layout, window: &Window) -> (Vec<(String, u32)>, f32) {
     let color = match (seat.nominated, seat.quiet_note) {
         (true, _) => theme::WARNING,
         (_, true) => MUTED,
         _ => WHITE,
     };
-    let note = (!seat.note.is_empty()).then(|| (seat.note.clone(), color));
-    let effects = seat.effects.iter().map(|name| {
-        let text = if seat.whole {
-            polish(name)
-        } else {
-            brief(name)
-        };
-        (text, theme::effect(name))
-    });
-    let all: Vec<(String, u32)> = note.into_iter().chain(effects).collect();
+    let count = usize::from(!seat.note.is_empty()) + seat.effects.len();
     let room = layout.touch[0] + 16.;
-    let mut parts = Vec::new();
-    let mut size = layout.small;
-    for shown in (1..=all.len()).rev() {
-        parts = all[..shown].to_vec();
-        for (text, _) in &mut parts[..shown - 1] {
+    let laid_out = |shown: usize, named: fn(&str) -> String| {
+        let note = (!seat.note.is_empty()).then(|| (seat.note.clone(), color));
+        let effects = seat.effects.iter();
+        let effects = effects.map(|name| (named(name), theme::effect(name)));
+        let mut parts: Vec<(String, u32)> = note.into_iter().chain(effects).collect();
+        if let Some((_, color)) = parts.get(shown) {
+            let more = (format!("+{}", count - shown), *color);
+            parts.truncate(shown);
+            parts.push(more);
+        }
+        for (text, _) in parts.iter_mut().take(shown.saturating_sub(1)) {
             text.push(',');
         }
-        if let Some((_, color)) = all.get(shown) {
-            parts.push((format!("+{}", all.len() - shown), *color));
-        }
         let texts: Vec<&str> = parts.iter().map(|(text, _)| text.as_str()).collect();
-        size = fit(&texts.join(" "), layout.small, room, window);
-        if seat.whole || size >= layout.small * 0.8 {
-            break;
-        }
+        let size = fit_label(&texts.join(" "), layout.small, room, window);
+        (parts, size)
+    };
+    if seat.whole || count == 0 {
+        return laid_out(count, polish);
     }
-    (parts, size)
+    (1..=count)
+        .rev()
+        .map(|shown| laid_out(shown, brief))
+        .find(|(_, size)| *size >= layout.small * 0.8)
+        .unwrap_or_else(|| laid_out(1, short))
 }
 
 /// A name and its size. One too long to read when it is made to fit is cut.
@@ -432,6 +432,7 @@ fn shorten(name: &str, layout: &Layout, room: f32, window: &Window) -> (String, 
 
 fn small(layout: &Layout) -> Div {
     div()
+        .font_family(theme::LABEL)
         .flex_none()
         .whitespace_nowrap()
         .text_size(u(layout.small))

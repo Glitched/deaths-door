@@ -12,7 +12,7 @@ use super::circle::{self, Layout, Seat};
 use super::icons::{Scale, Tone};
 use super::start::frame;
 use super::theme::{
-    BRIGHT, DEAD, GOLD, MUTED, TEXT, WARNING, WHITE, blood, fit, line, prose, title, u,
+    BRIGHT, DEAD, GOLD, MUTED, TEXT, WARNING, WHITE, blood, fit, label, line, prose, title, u,
 };
 use super::today::{self, Page, View};
 use super::{Act, App, marks, turn};
@@ -55,7 +55,7 @@ impl App {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(line(note, 20., MUTED)),
+                    .child(label(note, 20., MUTED)),
             )
             .children(buttons.map(|button| button.ml(u(10.))))
             .child(self.render_corner().ml(u(10.)))
@@ -192,7 +192,7 @@ impl App {
             ));
             div()
                 .mt(u(34.))
-                .child(line("How they were found", 20., MUTED))
+                .child(label("How they were found", 20., MUTED))
                 .child(
                     div()
                         .mt(u(10.))
@@ -245,7 +245,7 @@ impl App {
                     .child(headline),
             )
             .children(ways)
-            .child(line("Read aloud", 20., MUTED).mt(u(34.)))
+            .child(label("Read aloud", 20., MUTED).mt(u(34.)))
             .child(prose(read, 38., WHITE).mt(u(6.)).line_height(u(50.)))
             .child(div().flex_1())
             .child(
@@ -391,7 +391,7 @@ impl App {
         };
         let presets = [3, 5, 8].map(|minutes| {
             let on = full == minutes * 60;
-            let text = line(format!("{minutes} min"), 20., if on { GOLD } else { TEXT });
+            let text = label(format!("{minutes} min"), 20., if on { GOLD } else { TEXT });
             let ring = on.then(|| {
                 let ring = marks::ring(GOLD).absolute().left(u(-13.)).right(u(-13.));
                 ring.top(u(-6.)).h(u(38.))
@@ -444,7 +444,7 @@ impl App {
                     .flex_col()
                     .h(u(92.))
                     .child(line(peek, 26., if shown { GOLD } else { WHITE }))
-                    .child(line(note, 18., note_color)),
+                    .child(label(note, 18., note_color)),
             );
         let buttons = match ending {
             Some(buttons) => buttons,
@@ -491,13 +491,13 @@ impl App {
             self.button(Act::TimerAdd(minutes * 60))
                 .w(u(98.))
                 .h(u(72.))
-                .child(line(text, 20., TEXT))
+                .child(label(text, 20., TEXT))
         };
         let run = self
             .button(Act::TimerRun)
             .w(u(150.))
             .h(u(72.))
-            .child(line(run, 30., WHITE).font_weight(FontWeight::SEMIBOLD));
+            .child(line(run, 30., WHITE).font_weight(FontWeight::MEDIUM));
         let [x, y] = layout.centre;
         div()
             .absolute()

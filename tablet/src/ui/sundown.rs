@@ -7,7 +7,7 @@ use gpui::{Context, Div, Window, div, prelude::*};
 use super::circle::Layout;
 use super::start::frame;
 use super::theme::{
-    BRIGHT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, fit, line, prose, u,
+    BRIGHT, GOLD, MUTED, SIDE, TEXT, WARNING, WHITE, balanced, fit, label, line, prose, u,
 };
 use super::today::{self, Choice, View, votes};
 use super::vote::side;
@@ -39,7 +39,7 @@ impl App {
                     .h_full()
                     .gap(u(6.))
                     .child(line(count.to_string(), 32., WHITE))
-                    .child(line(if count == 1 { "vote" } else { "votes" }, 20., TEXT))
+                    .child(label(if count == 1 { "vote" } else { "votes" }, 20., TEXT))
             });
             div()
                 .flex_none()
@@ -58,7 +58,7 @@ impl App {
                                 .flex_none()
                                 .child(line(name.clone(), size, color)),
                         )
-                        .child(line(note, 20., note_color)),
+                        .child(label(note, 20., note_color)),
                 )
                 .children(recount)
         };
@@ -103,7 +103,7 @@ impl App {
             .flex()
             .flex_col()
             .child(line("Who is executed?", 26., WHITE))
-            .child(line(rule, 20., MUTED).mt(u(2.)).mb(u(14.)))
+            .child(label(rule, 20., MUTED).mt(u(2.)).mb(u(14.)))
             .child(
                 div()
                     .id("nominations")
@@ -150,7 +150,7 @@ impl App {
                     .child(line(text, 21., if on { GOLD } else { TEXT }))
             });
             div()
-                .child(line("What happens to them", 18., MUTED).mb(u(8.)))
+                .child(label("What happens to them", 18., MUTED).mb(u(8.)))
                 .child(div().flex().flex_wrap().gap(u(10.)).children(options))
         });
         let right = div()
@@ -164,7 +164,7 @@ impl App {
             .gap(u(20.))
             .child(
                 div()
-                    .child(line("The votes say", 18., MUTED))
+                    .child(label("The votes say", 18., MUTED))
                     .child(balanced(say(&advice), 48., WHITE, SIDE, window).line_height(u(54.)))
                     .child(balanced(why, 26., BRIGHT, SIDE, window).mt(u(14.))),
             )

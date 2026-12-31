@@ -13,7 +13,9 @@ use gpui::{Context, Div, Window, div, img, prelude::*};
 
 use super::icons::{Scale, Tone};
 use super::play::Copied;
-use super::theme::{DEAD, EVIL, GOLD, MUTED, SPENT, TEXT, WARNING, WHITE, fit, line, u, victory};
+use super::theme::{
+    DEAD, EVIL, GOLD, MUTED, SPENT, TEXT, WARNING, WHITE, fit, label, line, u, victory,
+};
 use super::turn::{self, polish};
 use super::{Act, App, marks};
 
@@ -168,7 +170,7 @@ impl App {
                     role.italic()
                         .child(marks::horns(EVIL).w(u(17.)).h(u(12.)).flex_none())
                 })
-                .child(line(role, 18., team).line_height(u(21.)));
+                .child(label(role, 18., team).line_height(u(21.)));
             let fate = fates.get(&player.name).cloned();
             let fate = fate
                 .unwrap_or_else(|| if player.is_alive { "Survived" } else { "Died" }.to_string());
@@ -193,7 +195,7 @@ impl App {
                     .child(div().relative().flex_none().size(u(icon)).children(picture))
                     .child(name)
                     .child(role)
-                    .child(line(fate, 18., fate_color).line_height(u(21.))),
+                    .child(label(fate, 18., fate_color).line_height(u(21.))),
             );
         }
         let lamp = lamp.map(|[x, y]| {
@@ -243,7 +245,7 @@ impl App {
             .child(victory(wins, 190., evil))
             .child(line(why, 26., WHITE))
             .child(line(now, 32., color).mt(u(24.)))
-            .child(line(about, 20., MUTED));
+            .child(label(about, 20., MUTED));
 
         let staying = game.players.iter();
         let staying = staying.filter(|p| p.character.category != CharacterType::Traveler);
@@ -257,7 +259,7 @@ impl App {
                 .h(u(92.))
                 .px(u(28.))
                 .child(line(text, 21., TEXT))
-                .children((!note.is_empty()).then(|| line(note.to_string(), 18., color)))
+                .children((!note.is_empty()).then(|| label(note.to_string(), 18., color)))
         };
         let copy = match copied {
             Copied::No => ("Copy the journal", "For the group chat", MUTED),
